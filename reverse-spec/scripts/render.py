@@ -27,15 +27,39 @@ import re
 import sys
 
 
-def _pdf_url_fetcher(url: str, *args, **kwargs):
-    """weasyprint용 URL fetcher. 보안 검증 발견: 기본 fetcher가 file:// 스킴을
-    그대로 가져와, 분석 대상이 통제 못하는 문서에 `<link href="file:///etc/passwd">`
-    같은 참조가 있으면 로컬 파일을 읽어 PDF에 임베드할 수 있었다(정보 노출).
-    file:/ 로컬 파일 스킴은 차단하고, 그 외(https 웹폰트 등)만 기본 처리한다."""
-    from weasyprint.urls import default_url_fetcher
+def _block_local_files(url: str) -> None:
+    """보안 검증 발견: 기본 fetcher가 file:// 스킴을 그대로 가져와, 분석 대상이
+    통제 못하는 문서에 `<link href="file:///etc/passwd">` 같은 참조가 있으면 로컬
+    파일을 읽어 PDF에 임베드할 수 있었다(정보 노출). file: 스킴은 차단한다."""
     if url.lower().startswith("file:"):
         raise ValueError(f"보안: 로컬 파일 참조 차단됨 ({url[:40]})")
+
+
+def _pdf_url_fetcher(url: str, *args, **kwargs):
+    """WeasyPrint < 68용 함수형 fetcher."""
+    from weasyprint.urls import default_url_fetcher
+    _block_local_files(url)
     return default_url_fetcher(url, *args, **kwargs)
+
+
+def _make_url_fetcher():
+    """WeasyPrint 버전 호환 fetcher 생성.
+
+    호환성 검증 발견: WeasyPrint 68부터 `url_fetcher`는 함수가 아니라
+    `URLFetcher` 객체여야 한다(`'function' object has no attribute
+    '_fail_on_errors'`로 PDF 생성 전체가 실패). 새 버전은 URLFetcher를
+    상속해 file: 차단을 유지하고, 구버전(함수형 API)은 기존 방식을 쓴다."""
+    try:
+        from weasyprint.urls import URLFetcher
+    except ImportError:
+        return _pdf_url_fetcher
+
+    class _SafeFetcher(URLFetcher):
+        def fetch(self, url, headers=None):
+            _block_local_files(url)
+            return super().fetch(url, headers)
+
+    return _SafeFetcher()
 
 
 def build_html(md_text: str, title: str, accent: str, lang: str = "ko") -> str:
@@ -86,7 +110,7 @@ def build_html(md_text: str, title: str, accent: str, lang: str = "ko") -> str:
 def render_pdf(md_text: str, out_path: pathlib.Path, title: str, accent: str, lang: str) -> None:
     from weasyprint import HTML
     HTML(string=build_html(md_text, title, accent, lang),
-         url_fetcher=_pdf_url_fetcher).write_pdf(str(out_path))
+         url_fetcher=_make_url_fetcher()).write_pdf(str(out_path))
 
 
 def render_html(md_text: str, out_path: pathlib.Path, title: str, accent: str, lang: str) -> None:
@@ -316,15 +340,30 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    for fmt in formats:  # 같은 타임스탬프로 세트 생성 (예: _104205.pdf + _104205.html)
+    # 같은 타임스탬프로 세트 생성 (예: _104205.pdf + _104205.html).
+    # 한 형식이 실패해도 나머지(특히 HTML)는 계속 생성한다 — PDF 엔진(Pango 등)
+    # 문제로 HTML까지 못 만드는 일을 막는다. 실패가 있으면 종료코드 1.
+    failed = []
+    for fmt in formats:
         out_path = out_dir / f"{args.name}_{ts}.{fmt}"
-        if fmt == "pdf":
-            render_pdf(md_text, out_path, args.title, args.accent, args.lang)
-        elif fmt == "docx":
-            render_docx(md_text, out_path, args.title)
-        else:
-            render_html(md_text, out_path, args.title, args.accent, args.lang)
+        try:
+            if fmt == "pdf":
+                render_pdf(md_text, out_path, args.title, args.accent, args.lang)
+            elif fmt == "docx":
+                render_docx(md_text, out_path, args.title)
+            else:
+                render_html(md_text, out_path, args.title, args.accent, args.lang)
+        except Exception as e:  # noqa: BLE001 — 형식별 실패를 격리하기 위해 의도적으로 광범위
+            failed.append(fmt)
+            print(f"❌ {fmt.upper()} 생성 실패: {type(e).__name__}: {e}", file=sys.stderr)
+            if fmt == "pdf":
+                print("   → PDF 엔진(weasyprint/Pango) 문제일 수 있음. "
+                      "`--format html` 또는 `--format docx,html` 로 대체하세요.",
+                      file=sys.stderr)
+            continue
         print(f"✅ {fmt.upper()} 생성 완료: {out_path}")
+    if failed:
+        return 1
     return 0
 
 

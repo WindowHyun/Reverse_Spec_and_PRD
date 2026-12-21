@@ -221,6 +221,7 @@ Static analysis is honest about its limits:
 │   └── skill-mcp-review.md  # official-docs-based Skill/MCP compliance review
 ├── tools/
 │   └── check-sync.sh        # verifies the shared-file copies are identical
+├── tests/                   # regression tests + React/Vue/Next fixtures (python3 -m unittest discover -s tests)
 └── examples/
     ├── mock-shop/           # demo mock e-commerce app (React Router)
     ├── reverse-prd-output/  # sample PRD from mock-shop (PDF+HTML pair, body md, flow JSON/SVG)
@@ -236,12 +237,18 @@ Static analysis is honest about its limits:
 
 ## Current validation status
 
-`extract.py`'s determinism is proven only on the bundled mock-shop example (hash-verified
-across runs). It's regex-based, so file-based routing (Next.js/Nuxt), Vue `<script setup>`,
-CSS-in-JS, and non-standard state patterns may be missed — see `reference.md` §1-I for the
-built-in low-fact-count warning. The large-codebase split mode is written as a procedure but
-hasn't been exercised on a real 30+ file project yet. Try it on your own codebase and sanity-check
-the extraction stats before relying on it for anything beyond a first draft.
+`extract.py` is regression-tested (`python3 -m unittest discover -s tests -v`, stdlib only)
+against small React / Vue 3 (`<script setup>`) / Next.js fixtures written in common industry
+styles, plus the mock-shop example. It handles guard wrappers (`PrivateRoute`, `withAuth`, Vue
+`meta`), nested/index routes, Next.js/Nuxt file routing, toast/modal/zod/yup messages with their
+trigger conditions, switch/ternary business rules, and TS-generic API calls.
+
+It is still regex/scanner based and **has not been run on a real production codebase**: custom
+guard components, `beforeEnter`/`middleware` conditions, in-house notification wrappers, and
+dynamically built routes can be missed or only flagged (`⚠️ guard code present`). Treat the fact
+tables as *candidates*: cross-check route protection, the rule table, and the message catalog
+against the code before putting them in a deliverable. The large-codebase split mode is written
+as a procedure but hasn't been exercised on a real 30+ file project yet. See `reference.md` §1-I.
 
 ## See also
 

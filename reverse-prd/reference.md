@@ -35,12 +35,16 @@
 
 ```
 추출 대상:
-⚙️ React Router createBrowserRouter/createHashRouter, <Route element={...}>
-⚙️ Vue Router routes 배열 (path/component, meta 중첩·lazy import 포함)
-⚙️ 라우트의 RequireAuth/role 가드 (JSX 래퍼)
-✍️ <nav> 내부 <a href>, <Link to>, <router-link to>, 앵커 #섹션ID (단일 페이지)
-✍️ Next.js pages/·app/ 파일 기반 라우팅
-✍️ Vue beforeEnter / Next.js middleware 기반 가드
+⚙️ React Router createBrowserRouter/createHashRouter/useRoutes(객체형, children 중첩),
+   JSX <Route> (중첩·index·레이아웃 라우트·`path="*"`)
+⚙️ Vue Router routes 배열 (path/component, meta 중첩·lazy import·children 포함)
+⚙️ 라우트 가드: 래퍼 태그명(Require*/*Guard/*Private*/*Protected*/AuthRoute 등),
+   HOC(`withAuth(Page)`), `role`/`roles`/`allowedRoles` 속성, Vue `meta`(requiresAuth·role),
+   레이아웃 라우트 가드의 자식 상속
+⚙️ Next.js app/·pages/ 파일 기반 라우팅, Nuxt pages/ (동적 세그먼트·라우트 그룹·API 핸들러)
+⚙️ Next.js middleware `matcher`에 걸리는 라우트, Vue `beforeEnter` → `⚠️ 가드 코드 있음`
+   (조건 자체는 확정 불가 — ✍️ LLM이 코드를 직접 읽어 판정)
+✍️ <nav> 내부 메뉴 구조, 앵커 #섹션ID (단일 페이지)
 
 추출 형식:
   [depth] path → 화면명 [보호여부]  (예: [1] /checkout → 결제화면 [로그인필요])
@@ -63,9 +67,11 @@
 
 ```
 추출 대상:
-- if / else / switch 조건문        → 분기 규칙 단서
+- if / else / switch 조건문        → 분기 규칙 단서 (⚙️ 메시지·리다이렉트·반환·값 대입이
+                                      있는 if, switch 값 매핑, 상수 간 삼항 계산을 자동 추출)
 - validation 함수                  → 입력 규칙 단서 (필수/형식/길이)
-- API endpoint 호출                → 기능/데이터 흐름
+- API endpoint 호출                → 기능/데이터 흐름 (⚙️ axios/fetch/$fetch/useSWR,
+                                      TS 제네릭 `http.get<T>("/x")`·템플릿 리터럴 포함)
 - 에러 처리                        → 예외 규칙 단서
 - 권한 체크 (role, permission, auth) → 접근 통제 / 사용자 롤 단서
 - 상수/임계값 (가격, 한도, 기준액)   → 비즈니스 규칙 단서
@@ -78,7 +84,9 @@
 
 ```
 추출 대상:
-⚙️ navigate(), router.push(), <Navigate to>, window.location 할당
+⚙️ navigate(), router.push/replace(), redirect(), location.assign/replace, <Navigate to>,
+   <Link to>/<NavLink>/<router-link>/<NuxtLink>, 내부 <a href="/…">, window.location 할당
+   (삼항·템플릿 리터럴 인자, `{ name: "route" }` 형태 포함)
 ✍️ 모달 open/close 트리거
 ✍️ 탭 전환, 단계(step) 이동, 결제/가입 등 퍼널 단계
 
@@ -90,12 +98,16 @@
 
 ```
 추출 대상:
-⚙️ alert() 호출의 문자열 인자
-⚙️ 검증 함수가 return하는 에러 메시지 문자열, setError() 인자
-⚙️ placeholder, aria-label 속성
-⚙️ JSX 텍스트 노드(빈 상태 문구 포함), {cond && "…"} / 삼항 조건부 문자열
-✍️ confirm()/toast 계열 등 그 외 알림 API
-✍️ i18n 키가 있으면 키와 기본 문구를 함께 수록 (t(...)/useTranslation)
+⚙️ alert()/confirm()/prompt(), toast·message·notification·Modal·Swal·ElMessage 등 알림/
+   대화상자 계열의 문자열 인자(title/content/okText/cancelText 포함)
+⚙️ 검증 함수가 return하는 에러 메시지, setError()/set*Error() 인자, `error.value = "…"`·
+   `errors.x = "…"` 대입, zod/yup/joi 검증 메시지(`.min(8, "…")`, `{ message: "…" }`)
+⚙️ placeholder, aria-label, title/alt/label 속성
+⚙️ JSX/Vue 템플릿 텍스트 노드(빈 상태 문구 포함), {cond && "…"} / 삼항 조건부 문자열
+   — 노출 조건은 둘러싼 `if`·`v-if`·`cond && <…>`·삼항식에서 자동 연결
+⚙️ i18n: `t("key")` — locales/·i18n/ 아래 JSON(ko 우선)이 있으면 문구로 해소,
+   없으면 키만 기록(`i18n 키(문구 미확인)`)
+✍️ 위에 없는 사내 래퍼 알림 함수(예: `showSnack()`)
 
 추출 형식:
   [ID | 문구(코드 원문 그대로) | 유형(에러/안내/빈상태/확인) | 노출 조건 | 근거 파일]
@@ -107,8 +119,10 @@
 
 ```
 추출 대상:
-⚙️ createContext/createStore/defineStore/createSlice 정의
-⚙️ use*() 훅 사용(구조분해/단일변수, 인자 유무 무관 — useSelector/useContext 포함)
+⚙️ createContext/createStore/defineStore/createSlice 정의(slice·store 이름 포함)
+⚙️ use*() 훅 사용(구조분해/단일변수, 인자 유무 무관 — useSelector/useContext 포함),
+   읽는 상태 조각(`useSelector((s) => s.cart.items)`)·queryKey 표기. 라우터/React
+   빌트인 훅(useNavigate·useState 등)은 상태가 아니므로 제외
 ✍️ 각 화면(컴포넌트)이 어떤 상태를 읽는지/쓰는지의 세부 매핑
 
 추출 형식:
@@ -120,9 +134,11 @@
 ```
 추출 대상:
 ⚙️ package.json dependencies 중 서드파티 서비스 SDK
-  (프레임워크/유틸 제외, 결제 PG·소셜 로그인·지도·분석·채팅 등)
-⚙️ 트래킹 호출: gtag(), ga(), amplitude.track(), mixpanel.track(),
-  dataLayer.push(), 커스텀 track()/logEvent() 등
+  (프레임워크/UI/상태관리 제외. 결제 PG·소셜 로그인·지도·분석·모니터링 등 이름 힌트가 있는
+  것은 '서비스 SDK 후보', 나머지는 '기타 라이브러리'로 분리 — 최종 판단은 사람/LLM)
+⚙️ 트래킹 호출: gtag(), ga(), ReactGA.event(), $gtag.event(), amplitude.track(),
+  mixpanel.track(), posthog.capture(), firebase logEvent(), fbq(), dataLayer.push(),
+  커스텀 track()/logEvent() 등
 ✍️ 서드파티 도메인으로의 fetch/<script src> 로드 분류
 
 추출 형식:
@@ -151,9 +167,16 @@
 - Vue `<script setup>` 문법, Svelte 컴포넌트
 - styled-components/emotion 등 CSS-in-JS 기반 상태·문구
 - Redux Toolkit 외의 커스텀 상태관리 패턴, 비표준 훅 네이밍(`use[A-Z]` 밖의 이름)
-- **JSX 블록 주석(`{/* ... */}`)과 여러 줄에 걸친 블록 주석(`/* ... */`)**: 한 줄
-  주석(`//`)과 트레일링 주석은 제거하지만 블록 주석 안의 죽은 코드는 남아 오탐될 수 있음
+- 정규식 리터럴 안의 따옴표(`/["']/`) 등 문자열 스캐너를 속이는 코드 — 실패 방향은
+  '주석이 덜 지워짐'(죽은 코드가 남음)이며, 문자열 안의 `//`·`/*`는 보존된다
+- 동적으로 조립되는 라우트/경로(`path: BASE + "/x"`), 변수에 담긴 메시지(`message.error(msg)`),
+  사내 래퍼 함수로 감싼 알림·라우팅, 설정 파일/DB에서 읽는 가드 규칙
+- `beforeEnter`·Next `middleware` 같은 **조건부 가드**: `⚠️ 가드 코드 있음`으로만 표시되고
+  실제 조건(누가 통과하는가)은 LLM/사람이 코드를 읽어 확정해야 함
 - 위 `## 1-A`~`1-G`에서 **✍️로 표시된 항목**(파서 미구현, LLM 수동 보완 대상)
+
+> 그래도 추출기는 '문서에 쓸 수 있는 사실'이 아니라 **'사실 후보'** 를 만든다. 특히 보호(🔒)
+> 표기·규칙 표·메시지 카탈로그는 코드와 한 번 대조한 뒤 문서에 넣는다.
 
 **추출 통계가 비정상적으로 낮으면(예: 라우트 0 · 컴포넌트 0인데 명백히 화면이 있는 코드)
 파서가 해당 코드의 패턴을 못 잡은 것으로 간주**하고, Step 1에서 다음을 수행한다:

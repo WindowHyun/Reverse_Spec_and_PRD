@@ -216,6 +216,7 @@ PDF는 공유/인쇄용. `--format docx,html`을 지정하면 PDF 대신 Word로
 │   └── skill-mcp-review.md  # 공식 문서 기반 Skill/MCP 준수 리뷰
 ├── tools/
 │   └── check-sync.sh        # 공유 파일 사본 일치 검증 스크립트
+├── tests/                   # 회귀 테스트 + React/Vue/Next 픽스처 (python3 -m unittest discover -s tests)
 └── examples/
     ├── mock-shop/           # 데모용 목 e-커머스 앱 (React Router)
     ├── reverse-prd-output/  # mock-shop PRD 샘플 (PDF+HTML 쌍, 본문 md, flow JSON/SVG)
@@ -231,12 +232,18 @@ PDF는 공유/인쇄용. `--format docx,html`을 지정하면 PDF 대신 Word로
 
 ## 현재 검증 상태
 
-`extract.py`의 결정성은 동봉된 mock-shop 예제(해시 검증)에서만 증명되었다. 정규식
-기반이라 Next.js/Nuxt 파일 기반 라우팅, Vue `<script setup>`, CSS-in-JS, 비표준 상태관리
-패턴은 놓칠 수 있다 — `reference.md` 1-I의 "추출 통계가 비정상적으로 낮을 때" 경고 절차
-참조. 대형 코드베이스 분할 모드는 절차로만 작성되었고 실제 30개 초과 프로젝트에서
-실행해본 적은 없다. 실제 코드베이스에 돌려보고 추출 통계가 합리적인지 먼저 확인한 뒤,
-초안 이상의 용도로 신뢰하기 바란다.
+`extract.py`는 현업에서 흔한 스타일로 작성한 소형 React / Vue 3(`<script setup>`) / Next.js
+픽스처와 mock-shop 예제에 대해 회귀 테스트(`python3 -m unittest discover -s tests -v`,
+stdlib만 사용)로 검증된다. 가드 래퍼(`PrivateRoute`·`withAuth`·Vue `meta`), 중첩/index 라우트,
+Next.js/Nuxt 파일 라우팅, toast·Modal·zod/yup 메시지와 그 노출 조건, switch/삼항 비즈니스
+규칙, TS 제네릭 API 호출을 추출한다.
+
+다만 여전히 정규식/스캐너 기반이고 **실제 운영 코드베이스에서 돌려본 적은 없다**: 사내 가드
+컴포넌트, `beforeEnter`/`middleware` 조건, 사내 알림 래퍼, 동적으로 조립되는 라우트는 놓치거나
+`⚠️ 가드 코드 있음`으로만 표시된다. 사실 표는 '확정 사실'이 아니라 **'사실 후보'** 로 보고,
+보호 여부·규칙 표·메시지 카탈로그는 코드와 대조한 뒤 산출물에 넣기 바란다. 대형 코드베이스
+분할 모드는 절차로만 작성되었고 실제 30개 초과 프로젝트에서 실행해본 적은 없다.
+`reference.md` 1-I 참조.
 
 ## 참고
 
