@@ -1754,6 +1754,9 @@ def main() -> int:
     md = build_facts_md(root, routes, comps, apis, consts, rules, trans, msgs,
                         state, integ, snap, secrets, base_urls)
     if args.output:
+        # 스킬 Step 1은 `reverse-*-output/_facts.md`처럼 아직 없는 폴더를 지정한다.
+        # allowed-tools에 mkdir가 없으므로 출력 폴더는 스크립트가 직접 만든다.
+        pathlib.Path(args.output).parent.mkdir(parents=True, exist_ok=True)
         pathlib.Path(args.output).write_text(md, encoding="utf-8")
         print(f"✅ 사실 표 생성 완료: {args.output}", file=sys.stderr)
     else:
@@ -1761,6 +1764,7 @@ def main() -> int:
 
     if args.emit_flow:
         flow = build_flow_skeleton(routes, trans, comps)
+        pathlib.Path(args.emit_flow).parent.mkdir(parents=True, exist_ok=True)
         pathlib.Path(args.emit_flow).write_text(
             json.dumps(flow, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"✅ 흐름 스켈레톤 생성 완료: {args.emit_flow}", file=sys.stderr)

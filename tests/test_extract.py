@@ -283,6 +283,33 @@ class SecretsAndMisc(unittest.TestCase):
         self.assertEqual(len(t.splitlines()), 3)
 
 
+class SkillWorkflow(unittest.TestCase):
+    """SKILL.md의 명령을 그대로 실행한다 — 출력 폴더가 아직 없는 상태(스킬의 실제 상황)."""
+
+    def test_step1_to_flowgen_into_missing_output_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = pathlib.Path(d) / "reverse-prd-output"  # 존재하지 않음
+            r = subprocess.run([sys.executable, str(SCRIPTS / "extract.py"), str(FIX / "react-shop"),
+                                "--output", str(out / "_facts.md"),
+                                "--emit-flow", str(out / "_flow.json")], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r = subprocess.run([sys.executable, str(SCRIPTS / "flowgen.py"),
+                                "--input", str(out / "_flow.json"),
+                                "--output", str(out / "sub" / "_flow.svg")], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue((out / "sub" / "_flow.svg").read_text(encoding="utf-8").startswith("<svg"))
+
+    def test_frontmatter_is_valid_and_matches_dirname(self):
+        import re
+        for sk in ("reverse-prd", "reverse-spec"):
+            t = (ROOT / sk / "SKILL.md").read_text(encoding="utf-8")
+            fm = re.match(r"^---\n(.*?)\n---\n", t, re.S)
+            self.assertIsNotNone(fm, sk)
+            self.assertIn(f"name: {sk}\n", fm.group(1))
+            self.assertIn("description:", fm.group(1))
+            self.assertIn("scripts/extract.py", fm.group(1))  # allowed-tools 패턴
+
+
 class Render(unittest.TestCase):
     def test_html_and_pdf_both_generated(self):
         with tempfile.TemporaryDirectory() as d:

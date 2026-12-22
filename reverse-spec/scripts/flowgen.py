@@ -187,6 +187,7 @@ def main() -> int:
     data = json.loads(pathlib.Path(args.input).read_text(encoding="utf-8"))
     svg = build_svg(data)
     if args.output:
+        pathlib.Path(args.output).parent.mkdir(parents=True, exist_ok=True)
         pathlib.Path(args.output).write_text(svg, encoding="utf-8")
         print(f"✅ SVG 생성 완료: {args.output}", file=sys.stderr)
     else:
