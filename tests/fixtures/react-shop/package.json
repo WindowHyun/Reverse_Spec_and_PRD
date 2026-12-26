@@ -1,0 +1,1 @@
+{"name":"shop-web","description":"쇼핑몰 웹","dependencies":{"react":"^18","react-dom":"^18","react-router-dom":"^6","@reduxjs/toolkit":"^2","react-redux":"^9","@tanstack/react-query":"^5","axios":"^1","antd":"^5","@tosspayments/payment-sdk":"^1","react-ga4":"^2","@sentry/react":"^7","kakao-js-sdk":"^1","zod":"^3"}}
