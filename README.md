@@ -237,18 +237,21 @@ Static analysis is honest about its limits:
 
 ## Current validation status
 
-`extract.py` is regression-tested (`python3 -m unittest discover -s tests -v`, stdlib only)
-against small React / Vue 3 (`<script setup>`) / Next.js fixtures written in common industry
-styles, plus the mock-shop example. It handles guard wrappers (`PrivateRoute`, `withAuth`, Vue
-`meta`), nested/index routes, Next.js/Nuxt file routing, toast/modal/zod/yup messages with their
-trigger conditions, switch/ternary business rules, and TS-generic API calls.
+`extract.py` is covered by the regression tests in `tests/` (`python3 -m unittest discover -s tests -v`,
+stdlib only; the PDF test needs `weasyprint`). It has also been run on public projects and
+checked against their code.
 
-It is still regex/scanner based and **has not been run on a real production codebase**: custom
-guard components, `beforeEnter`/`middleware` conditions, in-house notification wrappers, and
-dynamically built routes can be missed or only flagged (`⚠️ guard code present`). Treat the fact
-tables as *candidates*: cross-check route protection, the rule table, and the message catalog
-against the code before putting them in a deliverable. The large-codebase split mode is written
-as a procedure but hasn't been exercised on a real 30+ file project yet. See `reference.md` §1-I.
+| Target | Result | Caveat |
+|---|---|---|
+| React community app (~40 source files) | routes 12/12 · alert/confirm 22/22 · method and path match for 23 of 24 APIs (the other one is an OAuth redirect, listed under transitions) | **The parser was fixed while looking at this project, so this is not a measure of general accuracy** |
+| Vanilla JS + Firestore app | 44/44 literal toast/alert/confirm/prompt strings | SDK data access is not in the API table (warning only). Further defects, including printed secret values, were found here and fixed |
+| Rust and Kotlin repositories | "outside supported scope" warning | Not analyzed |
+
+The kind/effect columns of the rule table and the trigger conditions of messages have not been
+scored. Treat the fact tables as *candidates*, not facts, and follow the fact-check step in
+`SKILL.md` before putting them in a deliverable. Vue and Next.js are verified on fixtures only,
+and the large-codebase split mode is written as a procedure but has never been run. See
+`reference.md` 1-I.
 
 ## See also
 

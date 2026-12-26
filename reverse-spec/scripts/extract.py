@@ -15,20 +15,22 @@ reference.md의 1-A~1-H 추출 규칙을 파서(정규식 + 경량 스캐너)로
   python extract.py <대상경로> --output facts.md [--emit-flow flow.json]
 
 출력:
-  facts.md   : 1-A~1-H, 1-J 사실 표 (Markdown) — 문서의 사실 계층에 그대로 사용
+  facts.md   : 1-A~1-H, 1-J, 1-K 사실 후보 표 (Markdown) — 코드와 대조한 뒤 문서에 싣는다
   flow.json  : (선택) flowgen.py 입력용 흐름도 스켈레톤 — LLM이 라벨/점선 보강 후 사용
 """
 import argparse
 import json
 import pathlib
+import posixpath
 import re
 import subprocess
 import sys
 
 SRC_EXT = (".tsx", ".ts", ".jsx", ".js", ".mjs", ".vue", ".html")
-SKIP_DIRS = {"node_modules", ".git", "dist", "build", ".next", ".nuxt", ".output",
+SKIP_DIRS = {"tests", "__tests__", "__mocks__", "e2e", "cypress", "node_modules", ".git", "dist", "build", ".next", ".nuxt", ".output",
              "coverage", "__tests__", "__mocks__", "storybook-static"}
-SKIP_NAME_RE = re.compile(r"\.(?:test|spec|stories|story)\.\w+$|\.d\.ts$")
+SKIP_NAME_RE = re.compile(r"\.(?:test|spec|stories|story)\.\w+$|\.d\.ts$|"
+                          r"^(?:reportWebVitals|setupTests)\.[jt]sx?$")
 MAX_FILE_BYTES = 1_000_000  # 번들/minified 산출물 방지
 I18N_DIRS = {"locales", "locale", "i18n", "lang", "langs", "translations", "messages"}
 
@@ -279,7 +281,7 @@ def read_sources(root: pathlib.Path) -> dict:
                 continue
             if p.name != "package.json":
                 text = _strip_comments(text, markup=p.suffix in (".vue", ".html"))
-            files[str(p.relative_to(root))] = text
+            files[p.relative_to(root).as_posix()] = text
     return files
 
 
@@ -311,6 +313,128 @@ def load_i18n(root: pathlib.Path) -> dict:
             flat("", json.loads(p.read_text(encoding="utf-8")))
         except (ValueError, OSError):
             continue
+    return out
+
+
+# ── import 해석 ──────────────────────────────────────────────
+
+_IMPORT_RE = re.compile(
+    r"""(?<![\w$.])(?:import|export)\s+(?:type\s+)?([\w$*{}\s,]+?)\s+from\s*['"]([^'"\n]+)['"]|"""
+    r"""(?<![\w$.])import\s*['"]([^'"\n]+)['"]|"""
+    r"""(?<![\w$.])(?:import|require)\(\s*['"]([^'"\n]+)['"]|"""
+    r"""\bnew\s+URL\(\s*['"](\.[^'"\n]+)['"]\s*,\s*import\.meta""")
+_ASSET_RE = re.compile(r"\.(?:css|scss|sass|less|svg|png|jpe?g|gif|webp|ico|json|mp4|webm|woff2?|ttf|md)(?:\?.*)?$", re.I)
+_CODE_EXT = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".vue")
+
+
+def _iter_imports(src: str):
+    """(import 절, specifier)를 나열한다. 절이 없으면 ''."""
+    for m in _IMPORT_RE.finditer(src):
+        yield (m.group(1) or ""), next(g for g in m.groups()[1:] if g is not None)
+
+
+def _resolve_import(from_file: str, spec: str, files: dict):
+    """specifier를 분석 대상 파일 경로로 해석한다. 외부 패키지·에셋이면 None."""
+    if _ASSET_RE.search(spec):
+        return None
+    here = posixpath.dirname(from_file)
+    src_at = ("/" + from_file).rfind("/src/")
+    prefix = from_file[:src_at] if src_at > 0 else ""
+    if spec.startswith("."):
+        bases = [posixpath.normpath(posixpath.join(here, spec))]
+    else:
+        rest = spec[2:] if spec.startswith(("@/", "~/")) else spec
+        bases = [posixpath.join(prefix, "src", rest), posixpath.join(prefix, rest)]
+    for base in bases:
+        for cand in [base] + [base + e for e in _CODE_EXT] + [f"{base}/index{e}" for e in _CODE_EXT]:
+            cand = cand.lstrip("/")
+            if cand in files and cand.endswith(_CODE_EXT):
+                return cand
+    return None
+
+
+def _bindings(fname: str, src: str, files: dict) -> dict:
+    """{지역 이름: (대상 파일, "default" | 원래 이름)}."""
+    out = {}
+    for clause, spec in _iter_imports(src):
+        target = _resolve_import(fname, spec, files)
+        if not target or not clause:
+            continue
+        named = re.search(r"\{([^}]*)\}", clause)
+        if named:
+            for part in named.group(1).split(","):
+                bits = part.split()
+                if bits:
+                    out[bits[-1]] = (target, bits[0])
+        dm = re.match(r"\s*([A-Za-z_$][\w$]*)", clause)
+        if dm and not clause.lstrip().startswith("{"):
+            out[dm.group(1)] = (target, "default")
+    return out
+
+
+def _package_deps(files: dict) -> set:
+    deps = set()
+    for fname, text in files.items():
+        if fname.endswith("package.json"):
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            deps |= set(data.get("dependencies", {})) | set(data.get("devDependencies", {}))
+            deps |= set(data.get("peerDependencies", {}))
+    return deps
+
+
+def unreachable_files(files: dict) -> list:
+    """진입점(src/index·main, index.html의 script)에서 import로 도달하지 않는 소스.
+
+    판정이 불확실하면 빈 목록을 낸다: 파일 기반 라우팅 프레임워크, 진입점 미발견,
+    동적 glob import, 해석 못 한 별칭 import가 있는 경우. 결과는 표에서 지우지 않고
+    '(미사용 추정)' 표시에만 쓴다."""
+    deps = _package_deps(files)
+    if deps & {"next", "nuxt", "gatsby", "@sveltejs/kit", "expo-router", "@remix-run/react"}:
+        return []
+    entries = [f for f in files
+               if re.search(r"(?:^|/)src/(?:index|main)\.(?:[jt]sx?|mjs)$|^(?:index|main)\.(?:[jt]sx?|mjs)$", f)]
+    for f, src in files.items():
+        if f.endswith(".html"):
+            for m in re.finditer(r"""<script\b[^>]*\bsrc=["']([^"']+)["']""", src):
+                t = _resolve_import(f, "./" + m.group(1).lstrip("./"), files)
+                if t:
+                    entries.append(t)
+    if not entries:
+        return []
+    if any(re.search(r"import\.meta\.glob|require\.context|\bimport\(\s*`[^`]*\$\{", src)
+           for src in files.values()):
+        return []
+    seen, todo = set(), list(entries)
+    while todo:
+        f = todo.pop()
+        if f in seen:
+            continue
+        seen.add(f)
+        for _, spec in _iter_imports(files[f]):
+            if _ASSET_RE.search(spec):
+                continue
+            target = _resolve_import(f, spec, files)
+            if target:
+                todo.append(target)
+            elif not spec.startswith("."):
+                pkg = "/".join(spec.split("/")[:2 if spec.startswith("@") else 1])
+                if spec.startswith(("@/", "~/")) or (deps and pkg not in deps and not spec.startswith("node:")):
+                    return []
+    if len(seen) < 2 and not any(f.endswith(".html") for f in files):
+        return []
+    roots = {e[:("/" + e).rfind("/src/")] for e in entries if ("/" + e).rfind("/src/") >= 0}
+    out = []
+    for f in sorted(files):
+        if f in seen or not f.endswith(_CODE_EXT):
+            continue
+        if roots and not any(f.startswith((r + "/" if r else "") + "src/") for r in roots):
+            continue
+        if re.search(r"(?:^|/)(?:setupProxy|setupTests|service-?[wW]orker|sw)\.\w+$|\.(?:config|setup)\.\w+$|(?:^|/)(?:mocks|__mocks__)/", f):
+            continue
+        out.append(f)
     return out
 
 
@@ -752,7 +876,6 @@ def extract_routes(files: dict) -> list:
 # ── 1-B. 컴포넌트 ────────────────────────────────────────────
 
 _COMP_NAME_RE = re.compile(r"^[A-Z]\w*$")
-_REL_IMPORT = r"""["'](?:\.{1,2}/|@/|~/|src/)"""
 
 
 def _is_component_name(name: str) -> bool:
@@ -765,7 +888,7 @@ def extract_components(files: dict, routes: list = None) -> list:
     """컴포넌트(PascalCase)의 정의/참조를 수집한다. named export/import, async
     default export, HOC 래핑(`export default memo(Foo)`), 동적 import, `.vue` 파일,
     `@/` 별칭 import도 인식한다."""
-    defined, referenced = {}, set()
+    defined, referenced, imported_from = {}, set(), {}
     for fname, src in files.items():
         if fname.endswith(".vue"):
             defined.setdefault(_basename_no_ext(fname), fname)
@@ -779,13 +902,23 @@ def extract_components(files: dict, routes: list = None) -> list:
             defined.setdefault(m.group(1), fname)
         for m in re.finditer(r"export\s+(?:const|let|var|function|class)\s+([A-Z]\w*)", src):
             defined.setdefault(m.group(1), fname)
-        for m in re.finditer(r"import\s+([A-Z]\w*)\s+from\s+" + _REL_IMPORT, src):
-            referenced.add(m.group(1))
-        for m in re.finditer(r"import\s+\{([^}]+)\}\s+from\s+" + _REL_IMPORT, src):
-            for name in m.group(1).split(","):
-                name = name.split(" as ")[-1].strip()
+        for clause, spec in _iter_imports(src):
+            local = spec.startswith((".", "@/", "~/", "src/"))
+            target = _resolve_import(fname, spec, files)
+            if not clause or not (local or target) or _ASSET_RE.search(spec):
+                continue  # 에셋(svg 아이콘 등)은 컴포넌트 분석 대상이 아니다
+            names = []
+            dm = re.match(r"\s*([A-Za-z_$][\w$]*)", clause)
+            if dm and not clause.lstrip().startswith("{"):
+                names.append(dm.group(1))
+            named = re.search(r"\{([^}]*)\}", clause)
+            if named:
+                names += [part.split()[-1] for part in named.group(1).split(",") if part.split()]
+            for name in names:
                 if _COMP_NAME_RE.match(name):
                     referenced.add(name)
+                    if target:
+                        imported_from.setdefault(name, target)
         for m in re.finditer(r"import\(\s*['\"](?:\.{1,2}/|@/|~/|src/)([^'\"]+)['\"]", src):
             base = _basename_no_ext(m.group(1))
             if _COMP_NAME_RE.match(base):
@@ -796,6 +929,8 @@ def extract_components(files: dict, routes: list = None) -> list:
             defined.setdefault(c, r["source"])
         elif _is_component_name(c):
             referenced.add(c)
+    for n, target in imported_from.items():
+        defined.setdefault(n, target)  # 소스가 분석 대상에 있으면 "정보 없음"이 아니다
     names = {n for n in (referenced | set(defined)) if _is_component_name(n)}
     return [{"name": n, "source": defined.get(n, ""), "analyzed": n in defined}
             for n in sorted(names)]
@@ -810,44 +945,301 @@ def _norm_endpoint(s: str) -> str:
     return _tpl(s).strip()
 
 
+def _split_top(expr: str, seps: str) -> list:
+    """문자열·괄호를 건너뛰며 최상위의 구분 문자로 나눈다."""
+    out, depth, i, last = [], 0, 0, 0
+    while i < len(expr):
+        c = expr[i]
+        if c in "'\"`":
+            _, i = _str_lit_at(expr, i)
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif depth == 0 and c in seps:
+            out.append(expr[last:i])
+            last = i + 1
+        i += 1
+    out.append(expr[last:])
+    return out
+
+
+def _read_expr(src: str, i: int) -> str:
+    """src[i]부터 최상위 `,` `;` 개행 또는 닫는 괄호 전까지의 식."""
+    depth, j, n = 0, i, len(src)
+    while j < n:
+        c = src[j]
+        if c in "'\"`":
+            _, j = _str_lit_at(src, j)
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and (c in ",;" or (c == "\n" and src[i:j].strip()
+                                           and not src[i:j].rstrip().endswith(("+", "||", "??")))):
+            break
+        j += 1
+    return src[i:j].strip()
+
+
+def _eval_str(expr: str, env: dict, depth: int = 0) -> str:
+    """문자열 식을 평가한다. 알 수 없는 부분은 `{식}` 자리표시자로 남긴다."""
+    expr = expr.strip()
+    if not expr or depth > 6:
+        return ""
+    for op in ("||", "??"):
+        if op in expr:  # `process.env.X || "http://…"` → 코드에 적힌 기본값
+            last = expr.rsplit(op, 1)[1].strip()
+            if last[:1] in "'\"`":
+                return _eval_str(last, env, depth + 1)
+    parts = _split_top(expr, "+")
+    if len(parts) > 1:
+        return "".join(_eval_str(part, env, depth + 1) for part in parts)
+    if expr[0] in "'\"`":
+        val, end = _str_lit_at(expr, 0)
+        if val is None:
+            return ""
+        if expr[0] != "`":
+            return val
+        return re.sub(r"\$\{([^}]*)\}",
+                      lambda m: env[m.group(1).strip()] if m.group(1).strip() in env
+                      else "{" + m.group(1).strip() + "}", val)
+    return env[expr] if expr in env else "{" + expr + "}"
+
+
+def _string_env(fname: str, files: dict, _seen=None) -> dict:
+    """파일에서 보이는 문자열 상수(직접 선언 + import한 것)."""
+    _seen = _seen or set()
+    if fname in _seen:
+        return {}
+    _seen.add(fname)
+    src, env = files[fname], {}
+    for name, (target, orig) in _bindings(fname, src, files).items():
+        other = _string_env(target, files, _seen) if len(_seen) < 4 else {}
+        if orig in other:
+            env[name] = other[orig]
+    for m in re.finditer(r"(?<![\w$.])const\s+([A-Za-z_$][\w$]*)\s*(?::\s*string\s*)?=\s*(?=['\"`])", src):
+        val = _eval_str(_read_expr(src, m.end()), env)
+        if val:
+            env[m.group(1)] = val
+    return env
+
+
+def _function_spans(src: str) -> list:
+    """(이름, [(매개변수, 기본값)], 본문 시작, 본문 끝)."""
+    out = []
+    pats = (r"(?<![\w$.])(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(",
+            r"(?<![\w$.])function\s+([A-Za-z_$][\w$]*)\s*\(")
+    for pat in pats:
+        for m in re.finditer(pat, src):
+            op = m.end() - 1
+            cl = _find_matching_paren(src, op)
+            if cl == -1:
+                continue
+            am = re.match(r"\s*(?::\s*[\w<>\[\]]+\s*)?(?:=>)?\s*", src[cl + 1:])
+            j = cl + 1 + (am.end() if am else 0)
+            if j >= len(src):
+                continue
+            if src[j] == "{":
+                end = _find_matching(src, j, "{", "}")
+                if end == -1:
+                    continue
+            elif "=>" in src[cl + 1:j]:
+                end = j + len(_read_expr(src, j)) + 1
+            else:
+                continue
+            params = []
+            for part in _split_top(src[op + 1:cl], ","):
+                name, _, default = part.partition("=")
+                name = name.split(":")[0].strip()
+                if name:
+                    params.append((name, default.strip()))
+            out.append((m.group(1), params, j, end))
+    return out
+
+
+def _base_url_expr(call_args: str) -> str:
+    m = re.search(r"\bbaseURL\s*:\s*", call_args)
+    if m:
+        return _read_expr(call_args, m.end())
+    return "baseURL" if re.search(r"[{,]\s*baseURL\s*[,}]", call_args) else ""
+
+
+def _axios_setup(files: dict) -> dict:
+    """파일별 axios 인스턴스·팩토리·export 정보를 모은다."""
+    info, global_base = {}, ""
+    for fname, src in files.items():
+        if fname.endswith(("package.json", ".html")):
+            continue
+        env = _string_env(fname, files)
+        f = info[fname] = {"env": env, "inst": [], "factory": {}, "export": {}}
+        m = re.search(r"\baxios\.defaults\.baseURL\s*=(?!=)\s*", src)
+        if m:
+            global_base = _eval_str(_read_expr(src, m.end()), env)
+        spans = _function_spans(src)
+        for m in re.finditer(r"\baxios\.create\s*\(", src):
+            cl = _find_matching_paren(src, m.end() - 1)
+            if cl == -1:
+                continue
+            expr = _base_url_expr(src[m.end():cl])
+            owner = next((sp for sp in sorted(spans, key=lambda sp: sp[3] - sp[2])
+                          if sp[2] <= m.start() <= sp[3]), None)
+            head = src[max(0, m.start() - 80):m.start()]
+            am = re.search(r"((?:this\.)?[A-Za-z_$][\w$]*)\s*=\s*$", head)
+            returns = owner and (re.search(r"\breturn\b", src[owner[2]:owner[3]]) or src[owner[2]] != "{")
+            if returns:
+                f["factory"][owner[0]] = (owner[1], expr)
+            elif am:
+                f["inst"].append((am.group(1), m.start(), _eval_str(expr, env) if expr else ""))
+            elif re.search(r"export\s+default\s*$", head):
+                f["export"]["default"] = ("inst", _eval_str(expr, env) if expr else "")
+        for m in re.finditer(r"export\s+default\s+function\s+([A-Za-z_$][\w$]*)", src):
+            if m.group(1) in f["factory"]:
+                f["export"]["default"] = ("factory", f["factory"][m.group(1)])
+        for m in re.finditer(r"export\s+default\s+([A-Za-z_$][\w$]*)\s*;?\s*$", src, re.M):
+            name = m.group(1)
+            if name in f["factory"]:
+                f["export"]["default"] = ("factory", f["factory"][name])
+            else:
+                for n, _, base in f["inst"]:
+                    if n == name:
+                        f["export"]["default"] = ("inst", base)
+        for m in re.finditer(r"export\s+(?:const|let|function)\s+([A-Za-z_$][\w$]*)", src):
+            name = m.group(1)
+            if name in f["factory"]:
+                f["export"][name] = ("factory", f["factory"][name])
+            for n, _, base in f["inst"]:
+                if n == name:
+                    f["export"][name] = ("inst", base)
+    # 팩토리 호출과 import한 인스턴스 연결
+    for fname, f in info.items():
+        src = files[fname]
+        factories = {n: (v, f["env"]) for n, v in f["factory"].items()}
+        for local, (target, orig) in _bindings(fname, src, files).items():
+            exp = info.get(target, {}).get("export", {}).get(orig)
+            if not exp:
+                continue
+            if exp[0] == "factory":
+                factories[local] = (exp[1], info[target]["env"])
+            else:
+                f["inst"].append((local, -1, exp[1]))
+        for name, ((params, expr), tenv) in factories.items():
+            for m in re.finditer(r"((?:this\.)?[A-Za-z_$][\w$]*)\s*=\s*" + re.escape(name) + r"\s*\(", src):
+                cl = _find_matching_paren(src, m.end() - 1)
+                if cl == -1:
+                    continue
+                args = [a.strip() for a in _split_top(src[m.end():cl], ",") if a.strip()]
+                env = dict(tenv)
+                for i, (pname, default) in enumerate(params):
+                    raw = args[i] if i < len(args) else default
+                    env[pname] = _eval_str(raw, f["env"]) if raw else ""
+                f["inst"].append((m.group(1), m.start(), _eval_str(expr, env) if expr else ""))
+    return {"files": info, "global": global_base}
+
+
+def _join_url(base: str, path: str) -> tuple:
+    """(서버, 경로). 서버를 알 수 없으면 ''."""
+    if base and not re.match(r"^https?://", path):
+        path = base.rstrip("/") + ("/" + path.lstrip("/") if path else "")
+    m = re.match(r"^(https?://[^/?#]+|\{[^}]*\}(?=/|$))(.*)$", path)
+    if m:
+        return m.group(1), m.group(2) or "/"
+    return "", path
+
+
 def extract_api_calls(files: dict) -> list:
+    """HTTP 호출을 (메서드, 경로, 서버)로 수집한다. axios 인스턴스·팩토리의 baseURL을
+    합쳐 실제 요청 경로를 만든다 — 실코드 검증에서 baseURL을 빠뜨린 경로가 API 표
+    대부분을 틀리게 만들었고, 서로 다른 API(`/comments/create`, `/community/create`)가
+    하나로 합쳐졌다."""
+    setup = _axios_setup(files)
     calls = []
+
+    def add(method, path, base, fname):
+        server, endpoint = _join_url(base, _norm_endpoint(path))
+        if endpoint:
+            calls.append({"endpoint": endpoint, "method": method.upper(),
+                          "server": server, "source": fname})
+
     for fname, src in files.items():
         if fname.endswith("package.json"):
             continue
-        for m in re.finditer(r'\bfetch\(\s*[\'"`]([^\'"`]+)[\'"`]', src):
-            paren_idx = src.index("(", m.start())
-            close_idx = _find_matching_paren(src, paren_idx)
-            call_text = src[paren_idx:close_idx + 1] if close_idx != -1 else m.group(0)
-            method = "GET"
-            m_method = re.search(r'method:\s*[\'"](\w+)[\'"]', call_text)
-            if m_method:
-                method = m_method.group(1).upper()
-            calls.append({"endpoint": _norm_endpoint(m.group(1)), "method": method, "source": fname})
-        # Nuxt/SWR/ky 계열: $fetch("/api/x"), useFetch("/api/x"), useSWR("/api/x")
-        for m in re.finditer(r'\b(?:\$fetch|useFetch|useLazyFetch|useSWR|ky)\(\s*[\'"`]([^\'"`]+)[\'"`]', src):
-            close_idx = _find_matching_paren(src, src.index("(", m.start()))
-            call_text = src[m.start():close_idx + 1] if close_idx != -1 else m.group(0)
-            mm = re.search(r'method:\s*[\'"](\w+)[\'"]', call_text)
-            calls.append({"endpoint": _norm_endpoint(m.group(1)),
-                          "method": mm.group(1).upper() if mm else "GET", "source": fname})
-        # axios 직접 호출 및 인스턴스(`const http = axios.create()` → `http.get<T>("/x")`)
-        # 호출. 정확성 검증 발견: 제네릭 `get<Order[]>(` 형태를 놓쳐 API 일부가 누락됐다.
+        info = setup["files"].get(fname, {"env": {}, "inst": []})
+        env = info["env"]
+
+        def base_of(recv, pos, info=info):
+            found = [(p, b) for n, p, b in info["inst"] if n == recv]
+            if found:
+                before = [x for x in found if x[0] <= pos]
+                return True, max(before or found)[1] or setup["global"]
+            if recv == "axios":
+                return True, setup["global"]
+            return False, ""
+
+        def resolve(raw, pos, known):
+            """호출 첫 인자 → 경로. 알 수 없는 수신자는 경로 모양의 리터럴만 인정한다
+            (`map.get("key")` 오탐 방지)."""
+            raw = raw.strip()
+            if not raw:
+                return ""
+            if re.match(r"^[A-Za-z_$][\w$]*$", raw):
+                decls = list(re.finditer(r"(?<![\w$.])(?:const|let|var)\s+" + re.escape(raw) + r"\s*=\s*",
+                                         src[max(0, pos - 1500):pos]))
+                if decls and known:
+                    local = _read_expr(src, max(0, pos - 1500) + decls[-1].end())
+                    val = _eval_str(local, env) if local[:1] in "'\"`" or "+" in local else ""
+                else:
+                    val = env.get(raw, "")
+                return val if val.startswith(("/", "http", "{")) or (known and "/" in val) else ""
+            val = _eval_str(raw, env)
+            if raw[:1] not in "'\"`" and "+" not in raw:
+                return ""
+            if known:
+                return val
+            return val if val.startswith(("/", "http", "{")) and "/" in val else ""
+
         for m in re.finditer(
-                r"\b[\w$]+(?:\.[\w$]+)*\.(" + _METHODS + r")" + _GENERIC + r"\(\s*[\'\"`]"
-                r"(/[^\'\"`]*|https?://[^\'\"`]+|\$\{[^}]+\}[^\'\"`]*)", src):
-            calls.append({"endpoint": _norm_endpoint(m.group(2)), "method": m.group(1).upper(),
-                          "source": fname})
+                r"(?<![\w$])((?:this\.)?[A-Za-z_$][\w$]*(?:\.[\w$]+)*)\.\$?(" + _METHODS + r")"
+                + _GENERIC + r"\(", src):
+            known, base = base_of(m.group(1), m.start())
+            path = resolve(_read_expr(src, m.end()), m.start(), known)
+            if path:
+                add(m.group(2), path, base, fname)
+        for m in re.finditer(r"(?<![\w$])((?:this\.)?[A-Za-z_$][\w$]*)(?:\.request)?\(\s*\{", src):
+            known, base = base_of(m.group(1), m.start())
+            if not known:
+                continue
+            end = _find_matching(src, m.end() - 1, "{", "}")
+            obj = src[m.end():end]
+            um = re.search(r"\burl\s*:\s*", obj)
+            if um:
+                mm = re.search(r"\bmethod\s*:\s*['\"](\w+)['\"]", obj)
+                add(mm.group(1) if mm else "GET", resolve(_read_expr(obj, um.end()), m.start(), True), base, fname)
+        # fetch / Nuxt·SWR·ky 계열
+        for m in re.finditer(r"(?<![\w$.])(?:window\.)?(?:fetch|\$fetch|useFetch|useLazyFetch|useSWR|ky)"
+                             + _GENERIC + r"\(", src):
+            path = resolve(_read_expr(src, m.end()), m.start(), False)
+            if not path:
+                continue
+            cl = _find_matching_paren(src, m.end() - 1)
+            mm = re.search(r'method:\s*[\'"](\w+)[\'"]', src[m.start():cl + 1] if cl != -1 else "")
+            add(mm.group(1) if mm else "GET", path, "", fname)
         for m in re.finditer(r"//\s*(GET|POST|PUT|PATCH|DELETE)\s+(/\S+)", src):
-            calls.append({"endpoint": m.group(2), "method": m.group(1),
+            calls.append({"endpoint": m.group(2), "method": m.group(1), "server": "",
                           "source": fname + " (주석)"})
-    uniq = {}
+    real = {(c["endpoint"], c["method"]) for c in calls if "(주석)" not in c["source"]}
+    merged = {}
     for c in calls:
-        key = (c["endpoint"], c["method"])
-        # 실제 호출 근거가 있으면 주석 근거보다 우선
-        if key not in uniq or "(주석)" in uniq[key]["source"]:
-            uniq[key] = c
-    return sorted(uniq.values(), key=lambda c: (c["endpoint"], c["method"], c["source"]))
+        if "(주석)" in c["source"] and (c["endpoint"], c["method"]) in real:
+            continue
+        key = (c["endpoint"], c["method"], c["server"])
+        merged.setdefault(key, set()).add(c["source"])
+    return [{"endpoint": e, "method": m, "server": sv, "source": ", ".join(sorted(src_))}
+            for (e, m, sv), src_ in sorted(merged.items())]
 
 
 def extract_base_urls(files: dict) -> list:
@@ -864,6 +1256,8 @@ def extract_constants(files: dict) -> list:
     """SCREAMING_CASE 상수의 값. 숫자·문자열뿐 아니라 배열/객체 리터럴(상태 목록,
     라벨 매핑 등)도 수집한다 — 정책서의 코드값 정의표 근거가 된다."""
     consts = []
+    literals = _secret_literals(files)
+    files = {f: (src if f.endswith("package.json") else redact(src, literals)) for f, src in files.items()}
     for fname, src in files.items():
         if fname.endswith("package.json"):
             continue
@@ -882,8 +1276,32 @@ def extract_constants(files: dict) -> list:
                     continue
                 val = _collapse(src[op:close + 1], 160)
             consts.append({"name": name, "value": val, "source": fname})
-    uniq = {(c["name"], c["source"]): c for c in consts}
-    return sorted(uniq.values(), key=lambda c: (c["name"], c["source"]))
+        # 컴포넌트 안에 선언된 정책 목록·수치 — 실코드에서 신고 사유·카테고리·
+        # 페이지 크기가 통째로 빠졌다.
+        for m in re.finditer(r"(?<![\w$.])(?:const|let)\s+([a-z]\w*)\s*(?::[^=\n]+)?=\s*\[", src):
+            close = _find_matching(src, m.end() - 1, "[", "]")
+            if close != -1 and _is_string_list(src[m.end():close]):
+                consts.append({"name": m.group(1), "value": _collapse(src[m.end() - 1:close + 1], 300),
+                               "source": fname})
+        for m in re.finditer(r"\{\s*(\[[^\[\]]*\])\s*\.map\(", src):
+            if _is_string_list(m.group(1)[1:-1]):
+                consts.append({"name": "(인라인 목록)", "value": _collapse(m.group(1), 300), "source": fname})
+        for m in re.finditer(r"(?<![\w$.])const\s+((?:max|min)[A-Z]\w*|[a-z]\w*(?:Size|Limit|Max|Min|Count|Fee|"
+                             r"Price|Rate|Timeout|Duration|Days|Length|Threshold))\s*=\s*(-?\d[\d_.]*)\s*[;\n]", src):
+            consts.append({"name": m.group(1), "value": m.group(2), "source": fname})
+        for m in re.finditer(r"(?<![\w$.])(?:const|let)\s+((?:sample|mock|dummy|fake|SAMPLE|MOCK|DUMMY|FAKE)\w*)"
+                             r"\s*(?::[^=\n]+)?=\s*\[\s*\{", src):
+            consts.append({"name": m.group(1), "value": "⚠️ 샘플/목업 데이터 — 실제 연동 여부 확인 필요",
+                           "source": fname})
+    uniq = {(c["name"], c["source"], c["value"]): c for c in consts}
+    return sorted(uniq.values(), key=lambda c: (c["name"], c["source"], c["value"]))
+
+
+def _is_string_list(body: str) -> bool:
+    """배열 내부가 문자열 리터럴 2개 이상으로만 이루어졌는가."""
+    vals = _scan_args(body)
+    rest = re.sub(r"'[^'\n]*'|\"[^\"\n]*\"|`[^`]*`", "", body)
+    return len(vals) >= 2 and re.fullmatch(r"[\s,]*", rest) is not None
 
 
 # ── 메시지 / 규칙 공용: if 블록 + 메시지 항목 ─────────────────
@@ -947,7 +1365,7 @@ _PRIO = {"에러(검증)": 2, "에러": 2}
 
 
 def _kind_prio(kind: str) -> int:
-    if kind in ("UI 텍스트", "UI 텍스트(조건부)", "placeholder", "aria-label") or kind.startswith("속성:"):
+    if kind in ("UI 텍스트", "UI 텍스트(조건부)", "표시 문자열", "placeholder", "aria-label") or kind.startswith("속성:"):
         return 0
     if kind in ("에러(속성)", "안내(속성)"):
         return 1
@@ -1021,17 +1439,45 @@ def _text_cond(src: str, text_start: int) -> str:
     return ""
 
 
+_ERRORISH_RE = re.compile(
+    r"입력|선택해|필수|필요|해야|해\s?주세요|주세요|없습니다|않습니다|실패|오류|에러|올바|잘못|불가|초과|미만|이상|이하|만\s.*수\s?있|"
+    r"(?i:invalid|required|\bmust\b|cannot|can't|failed|error|please|too (?:long|short))")
+_SUCCESS_RE = re.compile(r"되었습니다|됐습니다|완료|성공|접수|(?i:success|completed|saved)")
+_CSS_VALUE_RE = re.compile(r"\d(?:px|rem|em|vh|vw|%)(?:\s|;|$)|#[0-9a-fA-F]{3,8}\b|^(?:rgb|hsl)a?\(")
+
+
+def _is_style_value(text: str) -> bool:
+    """CSS 값·클래스 조합·인증 헤더 접두는 사용자 문구가 아니다."""
+    if text.startswith(("Bearer ", "Basic ")):
+        return True
+    if _HANGUL_RE.search(text):
+        return False
+    if _CSS_VALUE_RE.search(text):
+        return True
+    tokens = text.split()
+    return (bool(tokens) and all(re.fullmatch(r"[a-z0-9_:/\[\]-]+", t) for t in tokens)
+            and any("-" in t for t in tokens))
+
+
+def _jsx_cond(src: str, tag_start: int) -> str:
+    """`{cond && (<Tag …` 형태에서 태그의 노출 조건."""
+    pre = src[max(0, tag_start - 200):tag_start]
+    m = re.search(r"\{\s*([^{}<>]+?)\s*(?:&&|\?)\s*\(?\s*$", pre)
+    return _collapse(m.group(1), 100) if m else ""
+
+
 def _message_items(src: str, i18n: dict = None) -> list:
     """사용자 노출 문구를 (위치, 문구, 유형) 목록으로 수집한다(조건 연결 전)."""
     items = []
 
     def add(pos, text, kind):
         text = _tpl(text).strip()
-        if not text:
-            return
+        if not text or _is_style_value(text):
+            return False
         if len(text) < 2 and not _HANGUL_RE.search(text):
-            return
+            return False
         items.append({"pos": pos, "text": text, "kind": kind})
+        return True
 
     # 알림/대화상자/alert/toast
     for m in _NOTIFY_RE.finditer(src):
@@ -1076,8 +1522,12 @@ def _message_items(src: str, i18n: dict = None) -> list:
             add(m.end(), val, "에러(속성)")
     for m in _RETURN_LIT_RE.finditer(src):
         val, _ = _str_lit_at(src, m.end())
-        if val and _looks_like_message(val) and not val.startswith("/"):
-            add(m.end(), val, "에러")
+        if val and _looks_like_message(val) and not val.startswith(("/", "http")):
+            fn = re.findall(r"(?:function\s+|(?:const|let)\s+)([A-Za-z_$][\w$]*)\s*(?:=\s*(?:async\s*)?\(|\()",
+                            src[max(0, m.start() - 600):m.start()])
+            validating = bool(fn) and re.search(r"(?i)valid|check|verify|rule|error", fn[-1])
+            # 시간 표시("방금 전") 같은 반환 문자열을 '에러'로 보고하지 않는다
+            add(m.end(), val, "에러" if validating or _ERRORISH_RE.search(val) else "표시 문자열")
     # zod / yup / joi 검증 메시지
     if _SCHEMA_LIB_RE.search(src):
         for m in _VALID_RE.finditer(src):
@@ -1093,7 +1543,8 @@ def _message_items(src: str, i18n: dict = None) -> list:
                     continue
                 if re.match(r"^[gimsuy]{1,6}$", val) or not val.strip():
                     continue
-                add(op + 1 + apos, val, "에러(검증)")
+                if not add(op + 1 + apos, val, "에러(검증)"):
+                    continue
                 first = _scan_args(args)[0][0] if _scan_args(args) else len(args)
                 head = _collapse(re.split(r",\s*(?=['\"`])", args, maxsplit=1)[0], 40)
                 head = "" if head.startswith(("'", '"', "`", "{")) else head
@@ -1118,6 +1569,21 @@ def _message_items(src: str, i18n: dict = None) -> list:
         add(m.start(1), m.group(1), "aria-label")
     for m in re.finditer(r'(?<![\w:-])(title|alt|label|emptyText|helperText)="([^"{]+)"', src):
         add(m.start(2), m.group(2), f"속성:{m.group(1)}")
+    # 커스텀 컴포넌트 prop에 적은 문구 (Content=, message=, text= …)
+    skip_keys = {"className", "class", "style", "key", "id", "to", "href", "src", "name", "value", "type",
+                 "placeholder", "aria-label", "title", "alt", "label", "emptyText", "helperText"}
+    for m in re.finditer(r"""(?<![\w:.-])([A-Za-z]\w*)\s*=\s*\{?\s*(["'`])([^"'`{}\n]*[\uac00-\ud7a3][^"'`{}\n]*)\2""", src):
+        if m.group(1) in skip_keys or m.group(1).startswith("data"):
+            continue
+        lo = max(0, m.start() - 800)
+        for tm in reversed(list(re.finditer(r"<[A-Za-z]", src[lo:m.start()]))):
+            parsed = _parse_jsx_open_tag(src, lo + tm.start())
+            if parsed and parsed[2] > m.start() and m.group(1) in parsed[1]:
+                added = add(m.start(3), m.group(3), f"속성:{m.group(1)}")
+                cond = _jsx_cond(src, lo + tm.start())
+                if added and cond:
+                    items[-1]["cond_override"] = cond
+                break
     # JSX/HTML 텍스트 노드 — 정확성 검증 발견: TS 제네릭(`<Order[]>(`)·화살표(`=>`)가
     # `>…<`로 오인돼 코드 조각이 문구로 수집됐다. 코드 표지(; => && || ==)와 직전
     # 문자(`=`,`-`,`]`)를 보고 걸러낸다.
@@ -1134,8 +1600,7 @@ def _message_items(src: str, i18n: dict = None) -> list:
     lit = r"""(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`((?:[^`\\]|\\.)*)`)"""
     for m in re.finditer(r"\{\s*([^{}]*?)\s*&&\s*" + lit, src):
         v = next(g for g in m.groups()[1:] if g is not None)
-        if _is_ui_text(v):
-            add(m.start(), v, "UI 텍스트(조건부)")
+        if _is_ui_text(v) and add(m.start(), v, "UI 텍스트(조건부)"):
             items[-1]["cond_override"] = _collapse(m.group(1), 100)
     for m in re.finditer(r"\?\s*" + lit + r"\s*:\s*" + lit, src):
         g = m.groups()
@@ -1144,22 +1609,89 @@ def _message_items(src: str, i18n: dict = None) -> list:
         pre = src[max(0, m.start() - 100):m.start()]
         pre = re.split(r"[{(\n;]|=>|(?<![=!<>])=(?!=)", pre)[-1].strip()
         for v, neg in ((a, False), (b, True)):
-            if v and _is_ui_text(v):
-                add(m.start(), v, "UI 텍스트(조건부)")
+            if v and _is_ui_text(v) and add(m.start(), v, "UI 텍스트(조건부)"):
                 if pre:
                     items[-1]["cond_override"] = _collapse(f"!({pre})" if neg else pre, 100)
     return items
 
 
+def _brace_blocks(src: str, pattern: str) -> list:
+    """pattern(끝이 `{`)으로 시작하는 블록의 (본문 시작, 끝) 목록."""
+    out = []
+    for m in re.finditer(pattern, src):
+        e = _find_matching(src, m.end() - 1, "{", "}")
+        if e != -1:
+            out.append((m.end(), e))
+    return out
+
+
+def _else_blocks(src: str) -> list:
+    out = []
+    for m in re.finditer(r"\bif\s*\(", src):
+        c = _find_matching_paren(src, m.end() - 1)
+        if c == -1:
+            continue
+        am = re.compile(r"\s*\{").match(src, c + 1)
+        if not am:
+            continue
+        e = _find_matching(src, am.end() - 1, "{", "}")
+        if e == -1:
+            continue
+        em = re.compile(r"\s*else\s*(?!if\b)(\{)?").match(src, e + 1)
+        if not em:
+            continue
+        if em.group(1):
+            end = _find_matching(src, em.end() - 1, "{", "}")
+        else:
+            end = src.find("\n", em.end())
+        if end != -1:
+            cond = _collapse(src[m.end():c], 150)
+            out.append({"cond": f"!({cond})", "start": em.end(), "end": end, "body": src[em.end():end]})
+    return out
+
+
+def _flow_context(src: str):
+    """try/catch·promise 체인 범위를 계산해, 위치 → (설명, 블록 시작) 함수를 돌려준다."""
+    catches = [(a, b, "실패 시(catch)") for a, b in
+               _brace_blocks(src, r"\bcatch\s*(?:\([^)]*\))?\s*\{")]
+    tries = [(a, b, None) for a, b in _brace_blocks(src, r"\btry\s*\{")]
+    for m in re.finditer(r"\.(then|catch)\s*\(", src):
+        e = _find_matching_paren(src, m.end() - 1)
+        if e != -1:
+            catches.append((m.end(), e, "실패 시(.catch)" if m.group(1) == "catch" else "성공 후(.then)"))
+
+    def at(pos):
+        inside = [x for x in catches + tries if x[0] <= pos < x[1]]
+        if not inside:
+            return "", -1
+        a, _, label = min(inside, key=lambda x: x[1] - x[0])
+        if label is None:  # try 본문: 앞에 await가 있으면 요청 성공 뒤에 뜨는 문구
+            label = "요청 성공 시(await 이후)" if re.search(r"\bawait\b", src[a:pos]) else ""
+        return label, a
+
+    return at
+
+
 def _attach_conditions(src: str, items: list, blocks: list) -> None:
+    all_blocks = blocks + _else_blocks(src)
+    flow = _flow_context(src)
     for it in items:
         cond = it.get("cond_override", "")
         if not cond and it.get("text_node"):
             cond = _text_cond(src, it["pos"])
-        b = _innermost(blocks, it["pos"])
+        b = _innermost(all_blocks, it["pos"])
         it["block"] = b
         if not cond and b:
             cond = b["cond"]
+        if _kind_prio(it["kind"]) > 0 and not it.get("cond_override") and not it["kind"].startswith(("버튼", "에러(검증)")):
+            label, start = flow(it["pos"])
+            if label:
+                if not cond:
+                    cond = label
+                elif b and b["start"] >= start:
+                    cond = f"{label} · {cond}"  # try/catch 안의 if
+                else:
+                    cond = f"{cond} · {label}"  # if 안의 try/catch
         it["cond"] = cond or ("-" if it["kind"] in ("UI 텍스트", "placeholder", "aria-label")
                               or it["kind"].startswith("속성:") else "코드 분기")
 
@@ -1169,6 +1701,9 @@ def extract_messages(files: dict, i18n: dict = None) -> list:
     for fname, src in files.items():
         if fname.endswith("package.json"):
             continue
+        if fname.endswith(".html"):  # noscript·CRA/Vite 기본 제목은 제품 문구가 아니다
+            src = re.sub(r"<noscript>.*?</noscript>|<title>\s*(?:React App|Vite App|Vite \+ [\w ]+)\s*</title>",
+                         lambda m: re.sub(r"[^\n]", " ", m.group(0)), src, flags=re.S)
         items = _message_items(src, i18n)
         _attach_conditions(src, items, _if_blocks(src))
         for it in items:
@@ -1208,7 +1743,8 @@ def _redirect_targets(body: str) -> list:
             if v.startswith("/"):
                 out.append(v)
     for m in re.finditer(r"\breturn\s+(['\"`])(/[^'\"`]*)\1", body):
-        out.append(m.group(2))
+        if not re.search(r"\.\w{2,5}$", m.group(2)):  # "/default.jpg"는 이동이 아니라 파일 경로
+            out.append(m.group(2))
     for m in re.finditer(r"\bname\s*:\s*['\"]([^'\"]+)['\"]", body):
         out.append(f"name:{m.group(1)}")
     return [_tpl(t) for t in dict.fromkeys(out)]
@@ -1227,22 +1763,43 @@ def extract_rules(files: dict, i18n: dict = None) -> list:
             continue
         blocks = _if_blocks(src)
         items = _message_items(src, i18n)
+        flow = _flow_context(src)
+        confirmed = set(re.findall(r"([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:window\.)?confirm\s*\(", src))
         by_block = {}
         for it in items:
             b = _innermost(blocks, it["pos"])
             if b is not None and _kind_prio(it["kind"]) > 0 and not it["kind"].startswith(("버튼",)):
                 by_block.setdefault(id(b), []).append(it)
         for b in blocks:
-            body = b["body"]
+            body, cond = b["body"], b["cond"]
             msgs = by_block.get(id(b), [])
             stops = bool(re.search(r"\b(?:return|throw)\b", body))
             targets = _redirect_targets(body)
+            bare = re.fullmatch(r"\s*return\s*;?\s*", body) is not None
             if msgs:
                 texts = " / ".join(f'"{m["text"]}"' for m in msgs[:3])
-                effect = f"메시지 {texts}" + (" 후 중단" if stops else "")
-                kind = "입력 검증"
+                # 블록 안 try/catch에서 뜨는 문구는 요청 결과 안내이지 입력 검증이 아니다
+                direct = [m for m in msgs if flow(m["pos"])[1] < b["start"]]
+                success = all("성공" in m["kind"] or _SUCCESS_RE.search(m["text"]) for m in msgs)
+                errorish = any(_ERRORISH_RE.search(m["text"]) or "에러" in m["kind"] for m in direct)
+                if re.match(r"(?:\w*[Ee]rror|err|e)\b(?!\s*[=!]==?\s*['\"]{2})", cond):
+                    kind, effect = "실패 처리", f"메시지 {texts}" + (" 후 중단" if stops else "")
+                elif re.search(r"\bconfirm\s*\(", cond) or cond in confirmed:
+                    kind, effect = "확인 절차", f"확인 승인 후 진행, 결과 메시지 {texts}"
+                elif success or not direct or not (stops or errorish or cond.startswith("!")):
+                    kind, effect = "분기 안내", f"메시지 {texts}"
+                else:
+                    kind, effect = "입력 검증", f"메시지 {texts}" + (" 후 중단" if stops else "")
             elif targets:
                 kind, effect = "접근 제어/이동", "이동 → " + ", ".join(f"`{t}`" for t in targets[:3])
+            elif bare and cond.lstrip("!") in confirmed:
+                kind, effect = "확인 절차", "취소하면 중단"
+            elif bare and re.match(r"^(?:is[A-Z]\w*ing|isLoading|loading|submitting|pending)\b(?:\[[\w.]+\])?$", cond):
+                kind, effect = "중복 실행 방지", "처리 중이면 무시"
+            elif re.search(r"\.length\s*(?:(?:<=|<)\s*\d+|>=\s*(?:[2-9]|\d\d)|>\s*[1-9])", cond):
+                kind, effect = "범위 제한", ("충족 시 중단" if stops else "충족할 때만 실행: " + _collapse(body, 60))
+            elif re.search(r"\.trim\(\)|(?:===|==|!==|!=)\s*(?:\"\"|'')", cond):
+                kind, effect = "입력 조건", "중단" if stops else "조건 충족 시에만 실행"
             elif stops:
                 rv = re.search(r"\b(?:return|throw)\b\s*([^;\n]*)", body)
                 rtxt = rv.group(1).strip() if rv else ""
@@ -1252,6 +1809,8 @@ def extract_rules(files: dict, i18n: dict = None) -> list:
                 elif re.search(r"\bthrow\b[^;\n]*['\"`]", body):
                     tm = re.search(r"\bthrow\b\s*([^;\n]*)", body)
                     kind, effect = "예외 발생", "throw " + _collapse(tm.group(1), 60)
+                elif rtxt[:1] in "'\"`" and len(rtxt) > 2:
+                    kind, effect = "표시 형식", "표시 " + _collapse(rtxt, 60)
                 elif re.match(r"^(?:-?\d|[A-Z][A-Z0-9_]{2,}\b|true\b|false\b|['\"`])", rtxt):
                     # 정책 값(숫자·상수·문자열)을 돌려주는 분기만 규칙으로 본다. `if (!x) return;`
                     # 같은 가드절·`return x`는 노이즈라 제외 — 비프런트엔드 코드에서 규칙 표의
@@ -1259,11 +1818,36 @@ def extract_rules(files: dict, i18n: dict = None) -> list:
                     kind, effect = "조건 반환", "반환 " + _collapse(rtxt, 60)
                 else:
                     continue
-            elif re.search(r"[A-Z][A-Z0-9_]{2,}|[+\-*/]?=\s*-?\d", body) and len(body) < 240:
-                kind, effect = "분기 규칙", _collapse(body, 90)
             else:
-                continue
-            rules.append({"kind": kind, "condition": b["cond"], "effect": effect, "source": fname})
+                # 로그 출력·문자열 속 대문자는 정책 상수의 근거가 아니다
+                core = re.sub(r"console\.\w+\([^\n]*|'[^'\n]*'|\"[^\"\n]*\"|`[^`]*`", "", body)
+                if not (re.search(r"\b[A-Z][A-Z0-9_]{2,}\b|[+\-*/]?=\s*-?\d", core) and len(body) < 240):
+                    continue
+                kind, effect = "분기 규칙", _collapse(body, 90)
+            rules.append({"kind": kind, "condition": cond, "effect": effect, "source": fname})
+        # `if (ok) {…} else { alert(…) }` — 검증 문구가 else 쪽에 있는 경우
+        for b in _else_blocks(src):
+            failed = [m for m in items if b["start"] <= m["pos"] < b["end"]
+                      and m["kind"].startswith(("확인(alert)", "알림")) and not _SUCCESS_RE.search(m["text"])]
+            if failed and _ERRORISH_RE.search(failed[0]["text"]):
+                rules.append({"kind": "입력 검증", "condition": b["cond"],
+                              "effect": f'메시지 "{failed[0]["text"]}"', "source": fname})
+        # 필수 입력 표시
+        fields = []
+        for m in re.finditer(r"<(?:input|textarea|select|Input|TextField|Select)\b", src):
+            parsed = _parse_jsx_open_tag(src, m.start())
+            if parsed and "required" in parsed[1]:
+                a = parsed[1]
+                label = next((a[k] for k in ("name", "value", "v-model", "placeholder", "type")
+                              if isinstance(a.get(k), str)), m.group(0)[1:])
+                fields.append(_collapse(str(label), 30))
+        if fields:
+            effect = "required 속성"
+            if not re.search(r"onSubmit|@submit|handleSubmit\(", src) or (
+                    "<form" in src and not re.search(r"<form[^>]*(?:onSubmit|@submit|action=)", src)):
+                effect += " — 폼 제출 처리(onSubmit)가 없어 실제로 검사되는지 확인 필요"
+            rules.append({"kind": "필수 입력", "condition": "required: " + ", ".join(dict.fromkeys(fields)),
+                          "effect": effect, "source": fname})
         # switch/case 값 매핑
         for m in re.finditer(r"\bswitch\s*\(", src):
             cl = _find_matching_paren(src, m.end() - 1)
@@ -1291,6 +1875,14 @@ def extract_rules(files: dict, i18n: dict = None) -> list:
             raw = m.group(1)
             cond = re.sub(r"^\s*(?:export\s+)?(?:const|let|var)\s+[\w$]+\s*(?::[^=]+)?=\s*|"
                           r"^\s*return\s+|^\s*[\w$.]+\s*=(?!=)\s*", "", raw).strip()
+            opened = []
+            for i, ch in enumerate(cond):
+                if ch == "(":
+                    opened.append(i)
+                elif ch == ")" and opened:
+                    opened.pop()
+            if opened:
+                cond = cond[opened[-1] + 1:].strip()
             if cond:
                 rules.append({"kind": "조건 계산", "condition": _collapse(cond, 80),
                               "effect": f"참 → {m.group(2)}, 거짓 → {m.group(3)}", "source": fname})
@@ -1313,8 +1905,11 @@ def extract_rules(files: dict, i18n: dict = None) -> list:
         for m in re.finditer(r'(?<![\w-]):disabled="([^"]+)"', src):
             rules.append({"kind": "동작 차단", "condition": _collapse(m.group(1), 120),
                           "effect": "버튼 비활성화", "source": fname})
-    uniq = {(r["kind"], r["condition"], r["effect"], r["source"]): r for r in rules}
-    return sorted(uniq.values(), key=lambda r: (r["kind"], r["condition"], r["source"]))
+    merged = {}  # 여러 파일에 복붙된 같은 규칙은 한 행으로
+    for r in rules:
+        merged.setdefault((r["kind"], r["condition"], r["effect"]), set()).add(r["source"])
+    return [{"kind": k, "condition": c, "effect": e, "source": ", ".join(sorted(src_))}
+            for (k, c, e), src_ in sorted(merged.items())]
 
 
 # ── 1-D. 화면 전환 ───────────────────────────────────────────
@@ -1328,11 +1923,17 @@ def _norm_target(t: str):
     return t or "/"
 
 
-def extract_transitions(files: dict) -> list:
+def _norm_external(t: str):
+    """location 이동 대상: 내부 경로 또는 외부 URL."""
+    t = _tpl(t).strip()
+    return t if re.match(r"^https?://", t) else _norm_target(t)
+
+
+def extract_transitions(files: dict, routes: list = None) -> list:
     """화면 이동 호출/링크 수집: navigate·router.push/replace·redirect·location,
     `<Navigate>`·`<Link>`·`<router-link>`·`<a href="/…">`. 삼항/템플릿 리터럴 인자와
-    `{ name: "route" }` 형태도 잡는다 — 실전 검증 발견: 문자열 리터럴 한 개만 받아서
-    삼항 인자·템플릿 리터럴 인자·`<Link to=…>`가 모두 빠져 흐름도가 사실상 비었다."""
+    `{ name: "route" }` 형태도 잡는다. 정의된 라우트와 맞지 않는 내부 경로는
+    `missing_route`로 표시한다(없는 화면으로 가는 메뉴)."""
     trans = []
 
     def add(target, via, fname):
@@ -1347,9 +1948,8 @@ def extract_transitions(files: dict) -> list:
         (re.compile(r"(?<![\w$.])[\w$]+\.(push)\s*\("), "push()"),
         (re.compile(r"(?<![\w$])redirect\s*\("), "redirect()"),
         (re.compile(r"\.redirect\s*\("), "redirect()"),
-        (re.compile(r"\blocation\.(assign|replace)\s*\("), None),
     ]
-    lit = r"""(?:\{\s*)?(?:"\s*)?(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`((?:[^`\\]|\\.)*)`)"""
+    lit = r"""\s*=\s*(?:\{\s*)?(?:"\s*)?(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`((?:[^`\\]|\\.)*)`)"""
     for fname, src in files.items():
         if fname.endswith("package.json"):
             continue
@@ -1364,16 +1964,40 @@ def extract_transitions(files: dict) -> list:
                     add(_norm_target(val), v, fname)
                 for nm in re.finditer(r"\bname\s*:\s*['\"]([^'\"]+)['\"]", args):
                     add(f"name:{nm.group(1)}", v, fname)
-        for m in re.finditer(r"<Navigate\b[^>]*?\bto=" + lit, src):
+        for m in re.finditer(r"(?<![\w$.])navigate\s*\(\s*-\d+\s*\)|\b(?:router|history|\$router)\.(?:back\s*\(|go\s*\(\s*-)", src):
+            add("(뒤로가기)", "history back", fname)
+        for m in re.finditer(r"<Navigate\b[^>]*?\bto" + lit, src):
             add(_norm_target(next(g for g in m.groups() if g is not None)), "<Navigate>", fname)
-        for m in re.finditer(r"<(?:Link|NavLink|router-link|RouterLink|NuxtLink)\b[^>]*?(?<![\w])(?::|v-bind:)?(?:to|href)=" + lit, src):
+        for m in re.finditer(r"<(?:Link|NavLink|router-link|RouterLink|NuxtLink)\b[^>]*?(?<![\w])(?::|v-bind:)?(?:to|href)" + lit, src):
             add(_norm_target(next(g for g in m.groups() if g is not None)), "링크(Link)", fname)
-        for m in re.finditer(r"<a\b[^>]*?\bhref=[\"'](/[^\"'#?]*)", src):
+        for m in re.finditer(r"<a\b[^>]*?\bhref\s*=\s*[\"'](/[^\"'#?]*)", src):
             add(_norm_target(m.group(1)), "링크(<a href>)", fname)
-        for m in re.finditer(r"\b(?:window\.)?location(?:\.href)?\s*=(?!=)\s*" + lit, src):
-            add(_norm_target(next(g for g in m.groups() if g is not None)), "window.location", fname)
+        # window.location = / .href = / .assign() / .replace() — 외부 URL·변수 포함
+        env = None
+        for m in re.finditer(r"(?<![\w$])(?:window\.|document\.)?location(?:(?:\.href)?\s*=(?!=)|\.(?:assign|replace)\s*\()\s*", src):
+            if env is None:
+                env = _string_env(fname, files)
+            expr = _read_expr(src, m.end())
+            if expr[:1] in "'\"`" or "+" in expr:
+                val = _eval_str(expr, env)
+            else:
+                val = env.get(expr, "")
+            add(_norm_external(val), "window.location", fname)
     uniq = {(t["target"], t["source"], t["via"]): t for t in trans}
-    return sorted(uniq.values(), key=lambda t: (t["source"], t["target"], t["via"]))
+    out = sorted(uniq.values(), key=lambda t: (t["source"], t["target"], t["via"]))
+    routes = extract_routes(files) if routes is None else routes
+    paths = [r["path"] for r in routes if r["path"] not in ("*", "/*")]
+    names = {r["name"] for r in routes if r.get("name")}
+    fold = not any(r.get("file_defined") for r in routes)
+    for t in out:
+        target = t["target"]
+        if not paths:
+            continue
+        if target.startswith("name:"):
+            t["missing_route"] = bool(names) and target[5:] not in names
+        elif target.startswith("/") and not re.search(r"\.\w{2,5}$", target) and not target.startswith("/api/"):
+            t["missing_route"] = _match_route(target, paths, fold) is None
+    return out
 
 
 # ── 1-F. 상태 관리 ───────────────────────────────────────────
@@ -1384,8 +2008,41 @@ _NON_STATE_HOOKS = {
     "useRoute", "usePathname", "useRouteError", "useHistory", "useMatch",
     "useState", "useRef", "useMemo", "useCallback", "useEffect", "useLayoutEffect",
     "useReducer", "useId", "useTransition", "useDeferredValue", "useTranslation",
-    "useForm", "useFormik",
+    "useForm", "useFormik", "useMediaQuery", "useWindowSize", "useDebounce", "useThrottle",
+    "useInView", "useOutletContext",
 }
+
+
+def _storage_usages(files: dict) -> list:
+    """localStorage/sessionStorage 키별 읽기·저장·삭제. 읽기만 하는 키는 오타·누락
+    후보라 표시한다(실코드: `user_id`로 저장하고 `userId`로 읽음)."""
+    keys, dynamic = {}, set()
+    for fname, src in files.items():
+        if fname.endswith("package.json"):
+            continue
+        env = None
+        for m in re.finditer(r"(?<![\w$])(localStorage|sessionStorage)\.(getItem|setItem|removeItem)\s*\(\s*", src):
+            expr = _read_expr(src, m.end())
+            if expr[:1] in "'\"":
+                key = expr.strip("'\"")
+            else:
+                env = _string_env(fname, files) if env is None else env
+                key = env.get(expr)
+            op = {"getItem": "읽기", "setItem": "저장", "removeItem": "삭제"}[m.group(2)]
+            if key is None:
+                if op == "저장":
+                    dynamic.add(m.group(1))
+                continue
+            ops, srcs = keys.setdefault((m.group(1), key), (set(), set()))
+            ops.add(op)
+            srcs.add(fname)
+    out = []
+    for (store, key), (ops, srcs) in keys.items():
+        fields = "·".join(o for o in ("읽기", "저장", "삭제") if o in ops)
+        if "읽기" in ops and "저장" not in ops and store not in dynamic:
+            fields += " — ⚠️ 저장하는 코드 미발견"
+        out.append({"hook": f'{store}["{key}"]', "fields": fields, "source": ", ".join(sorted(srcs))})
+    return out
 
 
 def extract_state(files: dict) -> list:
@@ -1432,6 +2089,7 @@ def extract_state(files: dict) -> list:
             if m.group(1) == "createContext" and not re.search(r"\bcreateContext\s*[(<]", src):
                 continue
             usages.append({"hook": f"({m.group(1)} 정의)", "fields": "-", "source": fname})
+    usages += _storage_usages(files)
     # createSlice 정의에 이름이 이미 있으면 이름 없는 중복 행 제거
     named = {(u["source"], u["hook"]) for u in usages if u["fields"] != "-"}
     usages = [u for u in usages if not (u["fields"] == "-" and (u["source"], u["hook"]) in named)]
@@ -1533,6 +2191,39 @@ def extract_secret_findings(root: pathlib.Path) -> list:
     return sorted(uniq.values(), key=lambda f: f["path"])
 
 
+# ── 비밀값 가리기 ─────────────────────────────────────────────
+
+_SECRET_NAME = (r"(?:api[_-]?key|secret|token|passw(?:or)?d|private[_-]?key|access[_-]?key|"
+                r"client[_-]?secret|authorization)")
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)([\w$]*" + _SECRET_NAME + r"[\w$]*[\"']?\s*[:=]\s*`?)([\"'])([^\"'\n`]{8,})\2")
+
+
+def _secret_literals(files: dict) -> set:
+    """이름이 비밀값을 뜻하는 상수·속성에 적힌 문자열 값. 표의 어느 칸에 옮겨지든
+    가릴 수 있도록 값 자체를 모은다."""
+    found = set()
+    for fname, src in files.items():
+        if fname.endswith("package.json"):
+            continue
+        for m in _SECRET_ASSIGN_RE.finditer(src):
+            value = m.group(3)
+            if not (_HANGUL_RE.search(value) or " " in value or value.startswith(("/", "{", "$"))):
+                found.add(value)
+        for pattern, _ in SECRET_KEY_PATTERNS:
+            found.update(m.group(0) for m in re.finditer(pattern, src))
+    return found
+
+
+def redact(text: str, literals=()) -> str:
+    """출력물에서 비밀값을 `[REDACTED]`로 바꾼다. 스킬 규칙: 값은 절대 문서에 싣지 않는다."""
+    for value in sorted(literals, key=len, reverse=True):
+        text = text.replace(value, "[REDACTED]")
+    for pattern, _ in SECRET_KEY_PATTERNS:
+        text = re.sub(pattern, "[REDACTED]", text)
+    return text
+
+
 # ── 출력 ─────────────────────────────────────────────────────
 
 def _escape_cell(v: str) -> str:
@@ -1571,10 +2262,40 @@ def guard_label(g: str) -> str:
     return f"🔒 {g.split(':', 1)[1]}" if g.startswith("role:") else g
 
 
+_OTHER_LANG_EXT = {".rs", ".kt", ".java", ".swift", ".dart", ".py", ".go", ".rb", ".php",
+                   ".cs", ".c", ".cpp", ".m"}
+_SDK_DATA_RE = re.compile(
+    r"\b(?:getDocs?|addDoc|setDoc|updateDoc|deleteDoc|onSnapshot)\s*\(\s*(?:collection|doc|query|\w+Ref)\b|"
+    r"\.from\(\s*['\"]\w+['\"]\s*\)\s*\.(?:select|insert|update|delete|upsert)\b|"
+    r"\b(?:useQuery|useMutation)\s*\(\s*gql`")
+
+
+def coverage_warnings(root: pathlib.Path, files: dict) -> list:
+    """표에 없는 것이 '없는 것'으로 읽히지 않도록, 추출기가 못 보는 영역을 문서 첫머리에 알린다."""
+    out = []
+    other = {}
+    for p in _walk_safe_files(root):
+        if p.suffix in _OTHER_LANG_EXT and not any(part in SKIP_DIRS for part in p.relative_to(root).parts):
+            other[p.suffix] = other.get(p.suffix, 0) + 1
+    analyzed = sum(1 for f in files if not f.endswith(("package.json", ".html")))
+    if sum(other.values()) > analyzed:
+        kinds = ", ".join(f"`{k}` {v}개" for k, v in sorted(other.items(), key=lambda kv: -kv[1])[:3])
+        out.append(f"**지원 범위 밖 코드가 대부분이다** ({kinds} / 분석한 소스 {analyzed}개). "
+                   "이 추출기는 React·Next·Vue·바닐라 JS 프런트엔드만 읽는다. 아래 표로 제품 전체를 설명하지 말 것.")
+    sdk = [f for f, src in files.items() if _SDK_DATA_RE.search(src)]
+    if sdk:
+        out.append("**SDK로 직접 데이터에 접근하는 코드가 있다** (" + ", ".join(f"`{f}`" for f in sdk[:8])
+                   + (f" 외 {len(sdk) - 8}개" if len(sdk) > 8 else "")
+                   + "). Firestore·Supabase·GraphQL 호출은 `1-C. API 호출` 표에 **나오지 않으므로** 해당 파일을 읽어 채울 것.")
+    return out
+
+
 def build_facts_md(root, routes, comps, apis, consts, rules, trans, msgs, state,
-                   integ, snap, secrets, base_urls=None) -> str:
-    s = ["<!-- scripts/extract.py 출력 — 결정적 사실 계층. LLM은 이 표를 근거로만 해석한다. -->",
+                   integ, snap, secrets, base_urls=None, dead=None, warnings=()) -> str:
+    s = ["<!-- scripts/extract.py 출력 — 정규식 기반 사실 후보. 코드와 대조하고 틀린 행은 [수동 정정]으로 고친다. -->",
          ""]
+    if warnings:
+        s += ["## ⚠️ 추출 범위 경고", ""] + [f"- {w}" for w in warnings] + [""]
     if secrets:
         s += ["## ⚠️ 1-J. 하드코딩 시크릿 노출 스캔 — 발견됨 (값은 미출력)", "",
               md_table(["파일 경로", "발견 패턴", "git 추적됨"],
@@ -1584,6 +2305,12 @@ def build_facts_md(root, routes, comps, apis, consts, rules, trans, msgs, state,
               "이력에 남아있으므로 값 로테이션 + 히스토리 제거를 권고한다.", ""]
     else:
         s += ["## 1-J. 하드코딩 시크릿 노출 스캔", "", "발견된 항목 없음 (스캔 범위 내).", ""]
+    dead = set(dead or ())
+
+    def src_cell(source):
+        return ", ".join(_code(f) + (" (미사용 추정)" if f in dead else "")
+                         for f in str(source).split(", "))
+
     api_routes = [r for r in routes if r["component"].startswith("(API")]
     screen_routes = [r for r in routes if not r["component"].startswith("(API")]
     s += ["## 1-H. As-Is 스냅샷 (비교 기준선)", "",
@@ -1593,7 +2320,7 @@ def build_facts_md(root, routes, comps, apis, consts, rules, trans, msgs, state,
                                     ["분석 파일", " · ".join(f"`{f}`" for f in snap["files"])]]),
           "", "## 1-A. 라우트 맵", "",
           md_table(["Path", "컴포넌트", "보호", "근거 파일"],
-                   [[r["path"], r["component"], guard_label(r["guard"]), f'`{r["source"]}`']
+                   [[r["path"], r["component"], guard_label(r["guard"]), src_cell(r["source"])]
                     for r in screen_routes]) if screen_routes else "(라우트 정의 미발견)",
           ]
     if api_routes:
@@ -1609,33 +2336,35 @@ def build_facts_md(root, routes, comps, apis, consts, rules, trans, msgs, state,
                      "✅ 소스 포함" if c["analyzed"] else "❌ import만 — [정보 없음]"]
                     for c in comps]) if comps else "(컴포넌트 미발견)",
           "", "## 1-C. API 호출", "",
-          md_table(["엔드포인트", "메서드", "근거"],
-                   [[_code(a["endpoint"]), a["method"], _code(a["source"])] for a in apis])
+          md_table(["엔드포인트", "메서드", "서버", "근거"],
+                   [[_code(a["endpoint"]), a["method"], _code(a["server"]) if a.get("server") else "-",
+                     src_cell(a["source"])] for a in apis])
           if apis else "(API 호출 미발견)"]
     if base_urls:
         s += ["", "**기본 URL 설정 (baseURL)**", "",
               md_table(["값(원문)", "근거 파일"], [[_code(v), _code(f)] for v, f in base_urls])]
     s += ["", "## 1-C. 비즈니스 상수", "",
           md_table(["상수", "값", "근거 파일"],
-                   [[_code(c["name"]), _code(c["value"]), _code(c["source"])] for c in consts])
+                   [[_code(c["name"]), _code(c["value"]), src_cell(c["source"])] for c in consts])
           if consts else "(상수 미발견)",
           "", "## 1-C. 검증/차단/분기 규칙", "",
           md_table(["유형", "조건", "효과", "근거 파일"],
-                   [[r["kind"], _code(r["condition"]), r["effect"], _code(r["source"])]
+                   [[r["kind"], _code(r["condition"]), r["effect"], src_cell(r["source"])]
                     for r in rules]) if rules else "(규칙 미발견)",
           "", "## 1-D. 화면 전환 호출", "",
-          md_table(["출발(파일)", "도착 경로", "방식"],
-                   [[_code(t["source"]), _code(t["target"]), t["via"]] for t in trans])
+          md_table(["출발(파일)", "도착 경로", "방식", "비고"],
+                   [[src_cell(t["source"]), _code(t["target"]), t["via"],
+                     "⚠️ 일치하는 라우트 미발견" if t.get("missing_route") else "-"] for t in trans])
           if trans else "(전환 호출 미발견)",
           "", "## 1-E. 사용자 노출 문구 (에러/메시지 카탈로그 원자료)", "",
           md_table(["ID", "문구", "유형", "노출 조건", "근거 파일"],
                    [[f"MSG-{i+1:02d}", m["text"], m["kind"],
-                     _code(m["cond"]) if m["cond"] != "-" else "-", _code(m["source"])]
+                     _code(m["cond"]) if m["cond"] != "-" else "-", src_cell(m["source"])]
                     for i, m in enumerate(msgs)]) if msgs else "(문구 미발견)",
           "", "## 1-F. 상태 관리 사용처", "",
           md_table(["상태 단위", "사용 필드/액션 (← 선택자)", "사용 파일"],
-                   [[_code(u["hook"]), u["fields"], _code(u["source"])] for u in state])
-          if state else "(전역 상태 사용 미발견)",
+                   [[_code(u["hook"]), u["fields"], src_cell(u["source"])] for u in state])
+          if state else "(전역 상태·브라우저 저장소 사용 미발견)",
           "", "## 1-G. 외부 연동 & 트래킹", "",
           "서비스 SDK 후보: " + (", ".join(_code(d) for d in integ["service_deps"])
                                 if integ["service_deps"] else "**해당 없음**"),
@@ -1648,34 +2377,73 @@ def build_facts_md(root, routes, comps, apis, consts, rules, trans, msgs, state,
           if integ["tracking"]
           else "트래킹 호출: **[정보 없음 — 트래킹 미구현 또는 서버 측]**",
           "",
+          *(["## 1-K. 진입점에서 도달하지 않는 파일 (미사용 추정)", "",
+             ", ".join(_code(f) for f in sorted(dead)), "",
+             "> import 그래프 기준. 이 파일들에서 나온 항목은 표에 `(미사용 추정)`으로 표시했다.", ""]
+            if dead else []),
           f"<!-- 추출 통계: 라우트 {len(screen_routes)} · 컴포넌트 {len(comps)} · API {len(apis)} · "
           f"상수 {len(consts)} · 규칙 {len(rules)} · 전환 {len(trans)} · 문구 {len(msgs)} · "
           f"상태 {len(state)} · 트래킹 {len(integ['tracking'])} -->"]
     return "\n".join(s) + "\n"
 
 
-def _match_route(target: str, route_paths: list):
-    """전환 대상 경로를 라우트 경로에 매칭한다(동적 세그먼트 `:id`는 임의 값과 일치)."""
+def _match_route(target: str, route_paths: list, fold_case: bool = True):
+    """전환 대상 경로를 라우트 경로에 매칭한다. react-router·vue-router처럼 대소문자를
+    무시하고(파일 기반 라우팅 제외), 동적·선택 세그먼트와 `/x/*`를 인정한다."""
+    norm = (lambda v: v.casefold()) if fold_case else (lambda v: v)
     if target in route_paths:
         return target
-    ts = target.strip("/").split("/")
+    want = norm(target.strip("/"))
     for rp in route_paths:
-        rs = rp.strip("/").split("/")
-        if rp == "/" or rp == "*":
-            continue
-        if len(rs) != len(ts):
-            continue
-        if all(a == b or a.startswith(":") for a, b in zip(rs, ts)):
+        if norm(rp.strip("/")) == want:
             return rp
+    ts = want.split("/")
+    for loose in (False, True):  # 1차: 리터럴 우선, 2차: 대상의 {식}이 어떤 조각이든 허용
+        for rp in route_paths:
+            if rp in ("/", "*", "/*"):
+                continue
+            rs = norm(rp.strip("/")).split("/")
+            if rs[-1] == "*":
+                rs = rs[:-1]
+                cand = ts[:len(rs)]
+            else:
+                cand = ts
+            while len(rs) > len(cand) and rs[-1].endswith("?"):
+                rs = rs[:-1]
+            if len(rs) != len(cand):
+                continue
+            if all(a == b or a.startswith(":") or (loose and b == ":param") for a, b in zip(rs, cand)):
+                return rp
     return None
 
 
-def build_flow_skeleton(routes, trans, comps) -> dict:
+def _import_closure(start: list, files: dict, stop: set) -> set:
+    """start에서 import로 닿는 파일. stop(다른 화면의 컴포넌트)은 넘어가지 않는다."""
+    seen, todo = set(), list(start)
+    while todo:
+        f = todo.pop()
+        if f in seen or f not in files:
+            continue
+        seen.add(f)
+        for _, spec in _iter_imports(files[f]):
+            t = _resolve_import(f, spec, files)
+            if t and t not in stop:
+                todo.append(t)
+    return seen
+
+
+def _is_ui_file(fname: str, src: str) -> bool:
+    """화면 이동을 화면에 귀속시켜도 되는 파일(UI·훅). API 인터셉터는 제외."""
+    return (fname.endswith((".vue", ".html")) or re.search(r"<[A-Za-z][\w.]*[\s/>]", src) is not None
+            or posixpath.basename(fname).startswith("use"))
+
+
+def build_flow_skeleton(routes, trans, comps, files=None) -> dict:
     """flowgen.py 입력 스켈레톤. LLM이 라벨/점선(추정 표시)을 보강해 사용한다.
 
-    화면 노드는 라우트(와일드카드·API 핸들러 제외), 간선은 '라우트에 연결된 소스
-    파일에서 발생한 화면 이동'이다. 컴포넌트→라우트 연결은 라우트의 컴포넌트명과
-    정의 파일로 잇는다."""
+    화면 노드는 라우트(와일드카드·API 핸들러 제외). 간선은 화면 컴포넌트와 그 화면이
+    쓰는 자식 컴포넌트에서 발생한 이동이고, 라우터 바깥(헤더·하단 메뉴)의 이동은
+    '공통 메뉴' 노드에서 나간다."""
     screens = [r for r in routes if r["path"] not in ("*", "/*") and not r["component"].startswith(("(API", "(리다이렉트"))]
     nodes, path_id, seen_paths = [], {}, set()
     for r in screens:
@@ -1697,24 +2465,45 @@ def build_flow_skeleton(routes, trans, comps) -> dict:
         f = r["source"] if r.get("file_defined") else comp_file.get(r["component"])
         if f:
             file_paths.setdefault(f, []).append(r["path"])
+    global_files = set()
+    if files:
+        screen_files = set(file_paths)
+        routers = [r["source"] for r in screens if not r.get("file_defined")]
+        owners = {}
+        for f, paths in list(file_paths.items()):
+            for child in _import_closure([f], files, screen_files - {f}):
+                owners.setdefault(child, []).extend(paths)
+        global_files = _import_closure(routers, files, screen_files) - screen_files
+        file_paths = {f: list(dict.fromkeys(p)) for f, p in owners.items()
+                      if f in screen_files or _is_ui_file(f, files[f])}
+        global_files = {f for f in global_files if f not in file_paths and _is_ui_file(f, files[f])}
     route_paths = list(path_id)
+    fold = not any(r.get("file_defined") for r in screens)
     edges, seen = [], set()
     for t in trans:
-        srcs = file_paths.get(t["source"], [])
         target = t["target"]
         if target.startswith("name:"):
             dst = name_path.get(target[5:])
+        elif target.startswith("/"):
+            dst = _match_route(target, route_paths, fold)
         else:
-            dst = _match_route(target, route_paths)
+            dst = None
         if not dst:
             continue
-        for sp in srcs:
-            if sp == dst or (sp, dst) in seen:
+        if t["source"] in global_files:
+            starts = [("_global", None)]
+        else:
+            starts = [(path_id[p], p) for p in file_paths.get(t["source"], []) if p in path_id]
+        for sid, sp in starts:
+            if sp == dst or (sid, dst) in seen:
                 continue
-            seen.add((sp, dst))
-            edges.append({"from": path_id[sp], "to": path_id[dst], "label": t["via"]})
-    entry = path_id.get("/", nodes[0]["id"] if nodes else "root")
-    return {"nodes": nodes, "edges": edges, "entry": [entry]}
+            seen.add((sid, dst))
+            edges.append({"from": sid, "to": path_id[dst], "label": t["via"]})
+    entry = [path_id.get("/", nodes[0]["id"] if nodes else "root")]
+    if any(e["from"] == "_global" for e in edges):
+        nodes.append({"id": "_global", "label": "공통 메뉴", "guard": "public"})
+        entry.append("_global")
+    return {"nodes": nodes, "edges": edges, "entry": entry}
 
 
 def main() -> int:
@@ -1743,7 +2532,7 @@ def main() -> int:
     apis = extract_api_calls(files)
     consts = extract_constants(files)
     rules = extract_rules(files, i18n)
-    trans = extract_transitions(files)
+    trans = extract_transitions(files, routes)
     msgs = extract_messages(files, i18n)
     state = extract_state(files)
     integ = extract_integrations(files)
@@ -1752,7 +2541,10 @@ def main() -> int:
     base_urls = extract_base_urls(files)
 
     md = build_facts_md(root, routes, comps, apis, consts, rules, trans, msgs,
-                        state, integ, snap, secrets, base_urls)
+                        state, integ, snap, secrets, base_urls, unreachable_files(files),
+                        coverage_warnings(root, files))
+    literals = _secret_literals(files)
+    md = redact(md, literals)
     if args.output:
         # 스킬 Step 1은 `reverse-*-output/_facts.md`처럼 아직 없는 폴더를 지정한다.
         # allowed-tools에 mkdir가 없으므로 출력 폴더는 스크립트가 직접 만든다.
@@ -1763,10 +2555,10 @@ def main() -> int:
         print(md)
 
     if args.emit_flow:
-        flow = build_flow_skeleton(routes, trans, comps)
+        flow = build_flow_skeleton(routes, trans, comps, files)
         pathlib.Path(args.emit_flow).parent.mkdir(parents=True, exist_ok=True)
         pathlib.Path(args.emit_flow).write_text(
-            json.dumps(flow, ensure_ascii=False, indent=2), encoding="utf-8")
+            redact(json.dumps(flow, ensure_ascii=False, indent=2), literals), encoding="utf-8")
         print(f"✅ 흐름 스켈레톤 생성 완료: {args.emit_flow}", file=sys.stderr)
 
     if secrets:

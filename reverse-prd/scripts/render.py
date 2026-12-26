@@ -62,11 +62,28 @@ def _make_url_fetcher():
     return _SafeFetcher()
 
 
+def _mark_long_cells(html: str) -> str:
+    """공백 없는 긴 값(파일 경로·조건식)이 든 셀만 임의 위치 줄바꿈을 허용한다.
+    전체 셀에 적용하면 `MSG-01` 같은 짧은 ID까지 글자 단위로 쪼개진다."""
+    def mark(m):
+        tag, attrs, inner = m.group(1), m.group(2) or "", m.group(3)
+        text = re.sub(r"<[^>]+>", " ", inner).strip()
+        if any(len(tok) > 18 for tok in text.split()):
+            # 경로는 `/` 뒤에서 먼저 끊기도록 (태그의 `</…>`는 건드리지 않는다)
+            inner = re.sub(r"(?<![<\s])/(?=\w)", "/<wbr>", inner)
+            return f'<{tag}{attrs} class="wrap">{inner}</{tag}>'
+        if len(text) <= 10:  # `MSG-01`, `기준 커밋` 같은 짧은 값은 글자 단위로 쪼개지 않는다
+            return f'<{tag}{attrs} class="short">{inner}</{tag}>'
+        return m.group(0)
+    return re.sub(r"<(td|th)(\s[^>]*)?>(.*?)</\1>", mark, html, flags=re.S)
+
+
 def build_html(md_text: str, title: str, accent: str, lang: str = "ko") -> str:
     import markdown
     # python-markdown 코어에 취소선(~~text~~)이 없어 <del>로 선치환 (HTML/PDF 공통)
     md_text = re.sub(r"~~(.+?)~~", r"<del>\1</del>", md_text)
     body = markdown.markdown(md_text, extensions=["tables", "toc", "fenced_code"])
+    body = _mark_long_cells(body)
     return f"""<!DOCTYPE html>
 <html lang="{lang}">
 <head>
@@ -83,6 +100,8 @@ def build_html(md_text: str, title: str, accent: str, lang: str = "ko") -> str:
   th {{ background: {accent}; color: white; padding: 8px 12px; text-align: left; }}
   td {{ border: 1px solid #ccc; padding: 7px 12px; vertical-align: top; }}
   tr:nth-child(even) td {{ background: #f5f7fa; }}
+  td.wrap, th.wrap {{ overflow-wrap: anywhere; min-width: 8em; }}
+  td.short, th.short {{ white-space: nowrap; }}
   code {{ background: #eef2f7; padding: 2px 5px; border-radius: 3px; font-size: 9.5pt; }}
   pre {{ background: #1e1e1e; color: #d4d4d4; padding: 14px; border-radius: 6px;
          font-size: 9pt; overflow-x: auto; }}

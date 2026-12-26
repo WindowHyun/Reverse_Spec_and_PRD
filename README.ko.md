@@ -232,17 +232,18 @@ PDF는 공유/인쇄용. `--format docx,html`을 지정하면 PDF 대신 Word로
 
 ## 현재 검증 상태
 
-`extract.py`는 현업에서 흔한 스타일로 작성한 소형 React / Vue 3(`<script setup>`) / Next.js
-픽스처와 mock-shop 예제에 대해 회귀 테스트(`python3 -m unittest discover -s tests -v`,
-stdlib만 사용)로 검증된다. 가드 래퍼(`PrivateRoute`·`withAuth`·Vue `meta`), 중첩/index 라우트,
-Next.js/Nuxt 파일 라우팅, toast·Modal·zod/yup 메시지와 그 노출 조건, switch/삼항 비즈니스
-규칙, TS 제네릭 API 호출을 추출한다.
+`extract.py`는 `tests/`의 회귀 테스트(`python3 -m unittest discover -s tests -v`, stdlib만 사용,
+PDF 테스트는 `weasyprint` 필요)로 검증한다. 공개 프로젝트에도 돌려 코드와 대조했다.
 
-다만 여전히 정규식/스캐너 기반이고 **실제 운영 코드베이스에서 돌려본 적은 없다**: 사내 가드
-컴포넌트, `beforeEnter`/`middleware` 조건, 사내 알림 래퍼, 동적으로 조립되는 라우트는 놓치거나
-`⚠️ 가드 코드 있음`으로만 표시된다. 사실 표는 '확정 사실'이 아니라 **'사실 후보'** 로 보고,
-보호 여부·규칙 표·메시지 카탈로그는 코드와 대조한 뒤 산출물에 넣기 바란다. 대형 코드베이스
-분할 모드는 절차로만 작성되었고 실제 30개 초과 프로젝트에서 실행해본 적은 없다.
+| 대상 | 대조 결과 | 주의 |
+|---|---|---|
+| React 커뮤니티 앱 (소스 약 40개) | 라우트 12/12 · alert/confirm 22/22 · API 24건 중 23건의 메서드·경로 일치(남은 1건은 OAuth 리다이렉트로 전환 표에 있음) | **이 프로젝트를 보며 파서를 고쳤으므로 일반화 정확도가 아니다** |
+| 바닐라 JS + Firestore 앱 | toast/alert/confirm/prompt 리터럴 44/44 | SDK 데이터 접근은 API 표에 없음(경고만). 비밀값 노출 등 결함이 여기서 추가로 발견돼 고침 |
+| Rust·Kotlin 저장소 | 지원 범위 밖 경고 출력 | 분석하지 않음 |
+
+규칙 표의 유형·효과와 문구의 노출 조건은 정확도를 채점하지 않았다. 사실 표는 '확정 사실'이
+아니라 **'사실 후보'** 이며, `SKILL.md`의 '사실 표 대조' 절차를 거쳐 산출물에 넣는다. Vue·Next.js는
+픽스처로만 검증했고, 대형 코드베이스 분할 모드는 절차로만 작성돼 실행해본 적이 없다.
 `reference.md` 1-I 참조.
 
 ## 참고

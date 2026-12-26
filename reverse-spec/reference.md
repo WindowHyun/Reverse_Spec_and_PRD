@@ -167,6 +167,11 @@
 - Vue `<script setup>` 문법, Svelte 컴포넌트
 - styled-components/emotion 등 CSS-in-JS 기반 상태·문구
 - Redux Toolkit 외의 커스텀 상태관리 패턴, 비표준 훅 네이밍(`use[A-Z]` 밖의 이름)
+- Firestore·Supabase·GraphQL처럼 **SDK로 직접 접근하는 데이터 호출** — API 표에 없고
+  `⚠️ 추출 범위 경고`에 파일명만 나온다
+- JS 프런트엔드가 아닌 코드(Kotlin·Swift·Dart·Python·Java·Rust 등) — 분석하지 않는다
+- 규칙의 유형·효과와 문구의 노출 조건은 둘러싼 구문에서 **추론한 값**이라 틀릴 수 있다
+- `1-K`(미사용 추정)는 import 그래프 기준이다. 별칭·동적 import를 해석하지 못하면 표시를 생략한다
 - 정규식 리터럴 안의 따옴표(`/["']/`) 등 문자열 스캐너를 속이는 코드 — 실패 방향은
   '주석이 덜 지워짐'(죽은 코드가 남음)이며, 문자열 안의 `//`·`/*`는 보존된다
 - 동적으로 조립되는 라우트/경로(`path: BASE + "/x"`), 변수에 담긴 메시지(`message.error(msg)`),
@@ -197,6 +202,9 @@
 - 코드 내 키 접두어 패턴: AKIA... (AWS), AIza... (Google), sk_live_/sk_test_
   (Stripe), ghp_/gho_ (GitHub), xox[baprs]- (Slack)
 - 스캔 대상 확장자: .ts/.tsx/.js/.jsx/.vue/.json/.yml/.yaml
+- 사실 표·흐름 JSON에 옮겨지는 값은 `[REDACTED]`로 가린다. 판별 기준은 위 키 패턴과
+  이름(`apiKey`·`secret`·`token`·`password` 등)이므로, **다른 이름에 담긴 비밀값은 가리지
+  못한다** — 문서를 내보내기 전에 상수 표를 눈으로 확인할 것
 - git 추적 대상이면 이미 커밋 이력에 남았다는 뜻이므로 위험도를 더 높게 표기
 - 심볼릭 링크는 따라가지 않는다(저장소 밖 파일 접근 차단)
 

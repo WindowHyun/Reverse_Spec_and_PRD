@@ -310,7 +310,230 @@ class SkillWorkflow(unittest.TestCase):
             self.assertIn("scripts/extract.py", fm.group(1))  # allowed-tools 패턴
 
 
+class RealWorldCommunityApp(unittest.TestCase):
+    """실제 프로젝트 대조에서 드러난 결함 유형을 고정한다 (팩토리 axios, 전역 메뉴,
+    시간 표시 문구, 컴포넌트 안 정책 목록, 미사용 파일 등)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.f = facts("community-app")
+        cls.apis = {(a["method"], a["endpoint"]): a for a in cls.f["apis"]}
+        cls.msgs = {m["text"]: m for m in cls.f["msgs"]}
+        cls.rules = {(r["kind"], r["condition"]): r for r in cls.f["rules"]}
+        cls.trans = {(t["source"].split("/")[-1], t["target"]) for t in cls.f["trans"]}
+
+    def test_api_paths_include_factory_base_url(self):
+        for key in (("GET", "/api/comments/posts/{postId}"), ("POST", "/api/comments/create"),
+                    ("POST", "/api/posts/create"), ("DELETE", "/api/posts/delete/{id}"),
+                    ("POST", "/api/bookmarks/{postId}/toggle")):
+            self.assertIn(key, self.apis)
+        self.assertEqual(self.apis[("POST", "/api/posts/create")]["server"],
+                         "http://api.example.test:8000")
+
+    def test_api_url_held_in_variable(self):
+        self.assertIn(("GET", "/api/posts/list?page={page}"), self.apis)
+
+    def test_spaced_jsx_attribute_link(self):
+        self.assertIn(("NavBar.jsx", "/Me"), self.trans)
+        self.assertIn(("NavBar.jsx", "/chat"), self.trans)
+
+    def test_external_redirects_and_back_navigation(self):
+        self.assertIn(("SignIn.jsx", "http://api.example.test:8000/api/oauth2/authorization/kakao"), self.trans)
+        self.assertIn(("createClient.js", "http://app.example.test/expired"), self.trans)
+        self.assertIn(("Header.jsx", "(뒤로가기)"), self.trans)
+
+    def test_target_without_route_is_flagged(self):
+        flags = {t["target"]: t.get("missing_route", False) for t in self.f["trans"]}
+        self.assertTrue(flags["/chat"])
+        self.assertFalse(flags["/Me"])      # 대소문자만 다른 경로는 같은 라우트
+        self.assertFalse(flags["/signin"])
+        self.assertFalse(flags["/posts/new"])
+
+    def test_flow_has_child_component_and_global_menu_edges(self):
+        fl = x.build_flow_skeleton(self.f["routes"], self.f["trans"], self.f["comps"], self.f["files"])
+        edges = {(e["from"], e["to"]) for e in fl["edges"]}
+        self.assertIn(("root", "posts_new"), edges)     # 자식 컴포넌트(WriteButton)의 이동
+        self.assertIn(("_global", "me"), edges)         # <Routes> 바깥 메뉴
+        self.assertIn(("me", "signIn"), edges)
+
+    def test_existing_sources_are_not_reported_as_unknown(self):
+        comps = {c["name"]: c for c in self.f["comps"]}
+        for n in ("CommentApi", "PostApi", "App"):
+            self.assertTrue(comps[n]["analyzed"], n)
+        self.assertNotIn("LogoIcon", comps)
+
+    def test_display_strings_are_not_errors_or_validation(self):
+        self.assertNotIn("에러", self.msgs["{diff}초 전"]["kind"])
+        for (kind, cond), r in self.rules.items():
+            if cond.startswith("diff <"):
+                self.assertNotEqual(kind, "입력 검증", cond)
+
+    def test_css_values_and_boilerplate_are_not_messages(self):
+        for t in ("2px solid #000", "1px solid #ccc", "chip chip-active", "React App",
+                  "You need to enable JavaScript to run this app."):
+            self.assertNotIn(t, self.msgs)
+
+    def test_custom_prop_message_and_condition(self):
+        self.assertEqual(self.msgs["등록되었습니다."]["cond"], "open")
+
+    def test_alert_conditions_distinguish_success_failure_and_else(self):
+        self.assertIn("성공", self.msgs["삭제되었습니다."]["cond"])
+        self.assertIn("실패", self.msgs["삭제에 실패했습니다."]["cond"])
+        self.assertEqual(self.msgs["북마크가 해제되었습니다."]["cond"], "!(on)")
+
+    def test_success_notice_is_not_input_validation(self):
+        self.assertNotIn(("입력 검증", "on"), self.rules)
+
+    def test_policy_lists_and_numbers_inside_components(self):
+        c = {c["name"]: c["value"] for c in self.f["consts"]}
+        self.assertIn("욕설", c["reportReasons"])
+        self.assertIn("요리", c["categories"])
+        self.assertEqual(c["pageSize"], "20")
+
+    def test_guard_rules_without_message(self):
+        self.assertIn(("입력 조건", "text.trim()"), self.rules)
+        self.assertIn(("중복 실행 방지", "isLiking"), self.rules)
+        self.assertIn(("범위 제한", "next.length <= 8"), self.rules)
+        req = next(r for (k, _), r in self.rules.items() if k == "필수 입력")
+        self.assertIn("확인 필요", req["effect"])
+
+    def test_boilerplate_branches_are_skipped(self):
+        self.assertFalse([r for r in self.f["rules"] if "reportWebVitals" in r["source"]])
+
+    def test_storage_keys_replace_media_query_noise(self):
+        hooks = {u["hook"] for u in self.f["state"]}
+        self.assertNotIn("useMediaQuery", hooks)
+        st = {u["hook"]: u["fields"] for u in self.f["state"]}
+        self.assertIn('localStorage["user_id"]', st)
+        self.assertIn("저장하는 코드 미발견", st['localStorage["userId"]'])
+        self.assertNotIn("미발견", st['localStorage["user_id"]'])
+
+    def test_unreachable_files_are_marked_not_dropped(self):
+        self.assertEqual(x.unreachable_files(self.f["files"]), ["src/legacy/OldList.jsx"])
+        out = subprocess.run([sys.executable, str(SCRIPTS / "extract.py"), str(FIX / "community-app")],
+                             capture_output=True, text=True).stdout
+        row = next(l for l in out.splitlines() if "옛 화면 안내입니다." in l)
+        self.assertIn("미사용 추정", row)
+
+
+class SecretsNeverPrinted(unittest.TestCase):
+    """실코드 검증: FIREBASE_CONFIG 상수를 옮기면서 apiKey 값이 사실 표에 그대로 찍혔다."""
+
+    def test_no_secret_value_reaches_any_output(self):
+        # 소스에 리터럴 키를 남기지 않도록 조합해 만든다
+        google = "AIza" + "B" * 35
+        plain = "s3cr3t-" + "v" * 16
+        app = (
+            "const FIREBASE_CONFIG = { apiKey: '%s', projectId: 'demo' };\n"
+            "const OPTIONS = { clientSecret: '%s' };\n"
+            "const API_TOKEN = '%s';\n"
+            "const secretList = ['%s', 'b'];\n"
+            "if (mode === 'x') { alert('키는 %s 입니다'); }\n"
+            "fetch('/api/items?key=%s');\n"
+            "window.location.href = 'https://example.test/?token=%s';\n"
+        ) % (google, plain, plain, google, google, google, google)
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            (root / "app.js").write_text(app, encoding="utf-8")
+            r = subprocess.run([sys.executable, str(SCRIPTS / "extract.py"), d,
+                                "--emit-flow", str(root / "out" / "f.json")], capture_output=True, text=True)
+            everything = r.stdout + r.stderr + (root / "out" / "f.json").read_text(encoding="utf-8")
+        for value in (google, plain):
+            self.assertNotIn(value, everything)
+        self.assertIn("[REDACTED]", r.stdout)
+        self.assertIn("demo", r.stdout)  # 비밀이 아닌 값은 남는다
+
+
+class VanillaAppNoise(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        root = pathlib.Path(self.d.name)
+        (root / "tests").mkdir()
+        (root / "tools").mkdir()
+        (root / "index.html").write_text('<div></div><script src="app.js"></script>', encoding="utf-8")
+        (root / "app.js").write_text(
+            "async function save() {\n"
+            "  const { error } = await db.save();\n"
+            "  if (error) { toast('저장 실패'); return; }\n"
+            "}\n"
+            "if (item) { item.innerHTML = render(item); }\n"
+            "const y = Math.min(m, H - (shortScreen ? 0 : 96));\n", encoding="utf-8")
+        (root / "tests" / "run.mjs").write_text("fetch('/from-test');", encoding="utf-8")
+        (root / "tools" / "migrate.mjs").write_text("fetch('/from-tool');", encoding="utf-8")
+        self.files = x.read_sources(root)
+
+    def tearDown(self):
+        self.d.cleanup()
+
+    def test_test_directories_are_skipped_and_tools_marked_unused(self):
+        self.assertNotIn("tests/run.mjs", self.files)
+        self.assertEqual(x.unreachable_files(self.files), ["tools/migrate.mjs"])
+
+    def test_request_failure_is_not_input_validation(self):
+        kinds = {(r["kind"], r["condition"]) for r in x.extract_rules(self.files)}
+        self.assertIn(("실패 처리", "error"), kinds)
+        self.assertNotIn(("입력 검증", "error"), kinds)
+
+    def test_validation_message_in_else_branch_becomes_a_rule(self):
+        rules = x.extract_rules({"a.jsx": "if (file.type.startsWith('image/')) { keep(file); } "
+                                          "else { alert('이미지 파일만 업로드할 수 있습니다.'); }"})
+        self.assertIn(("입력 검증", "!(file.type.startsWith('image/'))"),
+                      [(r["kind"], r["condition"]) for r in rules])
+
+    def test_dom_assignment_is_not_a_rule_and_ternary_condition_is_balanced(self):
+        rules = x.extract_rules(self.files)
+        self.assertFalse([r for r in rules if "innerHTML" in r["effect"]])
+        self.assertIn("shortScreen", [r["condition"] for r in rules if r["kind"] == "조건 계산"])
+
+
+class CoverageWarnings(unittest.TestCase):
+    """표에 없는 것이 '없는 것'으로 읽히면 안 되는 두 경우 (실코드 검증)."""
+
+    def _warnings(self, tree):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            for name, body in tree.items():
+                (root / name).write_text(body, encoding="utf-8")
+            return " ".join(x.coverage_warnings(root, x.read_sources(root)))
+
+    def test_mostly_unsupported_language(self):
+        self.assertIn("지원 범위 밖", self._warnings(
+            {"index.html": "<p>x</p>", "a.rs": "", "b.rs": ""}))
+
+    def test_sdk_data_access(self):
+        self.assertIn("app.js", self._warnings(
+            {"app.js": "const s = await getDocs(collection(db, 'places'));"}))
+
+    def test_quiet_for_plain_frontend(self):
+        self.assertEqual("", self._warnings({"app.js": "fetch('/api/a'); Array.from('ab');"}))
+
+
+class FlowLayout(unittest.TestCase):
+    def test_disconnected_nodes_do_not_make_an_unreadably_wide_diagram(self):
+        import re
+        import flowgen
+        nodes = [{"id": f"n{i}", "label": f"화면 {i}", "guard": "public"} for i in range(14)]
+        svg = flowgen.build_svg({"nodes": nodes, "edges": [{"from": "n0", "to": "n1"}], "entry": ["n0"]})
+        w, h = map(float, re.search(r'viewBox="0 0 ([\d.]+) ([\d.]+)"', svg).groups())
+        self.assertLess(w, 1100)
+        self.assertLess(w / h, 3)
+
+
 class Render(unittest.TestCase):
+    def test_long_paths_stay_inside_the_pdf_page(self):
+        try:
+            from weasyprint import HTML
+        except ImportError:
+            self.skipTest("weasyprint 미설치")
+        path = "`src/component/Community/VeryLongComponentFileNameNumberOne.jsx`"
+        row = ["MSG-101", "게시물이 북마크에 추가되었습니다!", "확인(alert)", "`updatedBookmarkStatus`", path]
+        md = x.md_table(["ID", "문구", "유형", "노출 조건", "근거 파일"], [row])
+        doc = HTML(string=render.build_html(md, "t", "#2c2c2c")).render()
+        for page in doc.pages:
+            for box in page._page_box.descendants():
+                if getattr(box, "element_tag", None) == "table" and hasattr(box, "position_x"):
+                    self.assertLessEqual(box.position_x + box.width, page.width - 40)
+
     def test_html_and_pdf_both_generated(self):
         with tempfile.TemporaryDirectory() as d:
             md = pathlib.Path(d) / "b.md"
